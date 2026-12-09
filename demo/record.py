@@ -1,10 +1,15 @@
-"""Record the demo walkthrough: real Gemini run, narrated with macOS `say`, assembled with ffmpeg.
+"""Record the demo walkthrough: a real Gemini run, narrated, captioned and edited, assembled with ffmpeg.
 
     uv run python demo/record.py    (server must be running at BASE with a real model)
+
+Editing is done in two places. In the browser: captions, chapter cards, click highlights and zoom-ins are
+drawn as overlays while recording. In ffmpeg: narration is laid on the timeline, waits for the model are
+sped up 4x, and the video fades in and out.
 """
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 import urllib.parse
@@ -15,16 +20,75 @@ from playwright.sync_api import sync_playwright
 BASE = "http://localhost:8765"
 OUT = Path(__file__).parent / "out"
 OUT.mkdir(exist_ok=True)
-VOICE = "Samantha"
+VOICE, RATE = "Daniel", "188"
 TITLE = (Path(__file__).parent / "title.html").resolve().as_uri()
+FAST = 4.0
+
+OVERLAY_JS = r"""
+(() => {
+  const css = `
+  #__cap{position:fixed;left:50%;bottom:34px;transform:translateX(-50%);max-width:1100px;padding:10px 20px;border-radius:10px;
+    background:rgba(8,10,14,.82);color:#fff;font:600 22px/1.4 -apple-system,system-ui,sans-serif;text-align:center;
+    z-index:2147483647;opacity:0;transition:opacity .25s;pointer-events:none;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+  #__chap{position:fixed;left:36px;top:96px;z-index:2147483647;pointer-events:none;opacity:0;transform:translateX(-20px);
+    transition:all .45s cubic-bezier(.2,.7,.2,1);font-family:-apple-system,system-ui,sans-serif}
+  #__chap .n{font:700 14px/1 ui-monospace,monospace;color:#3ddc97;letter-spacing:.2em}
+  #__chap .t{margin-top:6px;font:700 30px/1.1 -apple-system,system-ui,sans-serif;color:#fff;padding:8px 14px;
+    background:linear-gradient(90deg,rgba(91,140,255,.95),rgba(61,220,151,.9));border-radius:8px}
+  #__fast{position:fixed;right:30px;top:90px;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .25s;
+    font:700 18px/1 -apple-system,system-ui,sans-serif;color:#0b0d12;background:#ffd166;padding:8px 12px;border-radius:999px}
+  .__ring{position:fixed;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;border:3px solid #ffd166;
+    z-index:2147483647;pointer-events:none;animation:__r .6s ease-out forwards}
+  @keyframes __r{to{transform:scale(3.2);opacity:0}}`;
+  function boot() {
+    if (document.getElementById('__cap')) return;
+    const root = document.documentElement;
+    const st = document.createElement('style'); st.textContent = css; root.appendChild(st);
+    for (const id of ['__cap', '__chap', '__fast']) { const d = document.createElement('div'); d.id = id; root.appendChild(d); }
+    document.getElementById('__fast').textContent = '⏩ 4× speed';
+    addEventListener('mousedown', e => { const r = document.createElement('div'); r.className = '__ring';
+      r.style.left = e.clientX + 'px'; r.style.top = e.clientY + 'px'; root.appendChild(r); setTimeout(() => r.remove(), 700); }, true);
+  }
+  window.__cap = (parts) => { boot(); const el = document.getElementById('__cap'); let t = 0;
+    (window.__capT || []).forEach(clearTimeout); window.__capT = [];
+    parts.forEach(([txt, ms]) => { window.__capT.push(setTimeout(() => { el.textContent = txt; el.style.opacity = 1; }, t)); t += ms; });
+    window.__capT.push(setTimeout(() => el.style.opacity = 0, t)); };
+  window.__chap = (n, txt) => { boot(); const el = document.getElementById('__chap');
+    el.innerHTML = `<div class="n">${n}</div><div class="t">${txt}</div>`; el.style.opacity = 1; el.style.transform = 'none';
+    setTimeout(() => { el.style.opacity = 0; el.style.transform = 'translateX(-20px)'; }, 3200); };
+  window.__fast = (on) => { boot(); document.getElementById('__fast').style.opacity = on ? 1 : 0; };
+  window.__zoom = (sel, s) => { const b = document.body; b.style.transition = 'transform .9s cubic-bezier(.3,.7,.2,1)';
+    if (!sel) { b.style.transform = 'none'; return; }
+    const el = document.querySelector(sel); if (!el) return;
+    const r = el.getBoundingClientRect();
+    b.style.transformOrigin = `${r.left + r.width / 2 + scrollX}px ${r.top + Math.min(r.height, innerHeight) / 2 + scrollY}px`;
+    b.style.transform = `scale(${s || 1.35})`; };
+  if (document.readyState !== 'loading') boot(); else addEventListener('DOMContentLoaded', boot);
+})();
+"""
 
 
 def tts(i: int, text: str) -> tuple[Path, float]:
     aiff = OUT / f"n{i:02d}.aiff"
-    subprocess.run(["say", "-v", VOICE, "-r", "185", "-o", str(aiff), text], check=True)
+    subprocess.run(["say", "-v", VOICE, "-r", RATE, "-o", str(aiff), text], check=True)
     dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                          "-of", "csv=p=0", str(aiff)]).decode().strip())
     return aiff, dur
+
+
+def caption_parts(text: str, dur: float) -> list[tuple[str, int]]:
+    """Split narration into caption lines of at most ~90 characters, timed by length."""
+    parts: list[str] = []
+    for sent in re.split(r"(?<=[.!?])\s+", text.strip()):
+        while len(sent) > 95:
+            cut = max(sent.rfind(", ", 0, 95), sent.rfind(": ", 0, 95), sent.rfind("; ", 0, 95))
+            cut = cut if cut > 30 else sent.rfind(" ", 0, 90)
+            parts.append(sent[:cut + 1].strip())
+            sent = sent[cut + 1:].strip()
+        if sent:
+            parts.append(sent)
+    total = sum(len(p) for p in parts) or 1
+    return [(p, int(dur * 1000 * len(p) / total)) for p in parts]
 
 
 def title_url(**kw: str) -> str:
@@ -33,34 +97,53 @@ def title_url(**kw: str) -> str:
 
 def main() -> None:
     cues: list[tuple[float, Path]] = []
+    fast: list[tuple[float, float]] = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         ctx = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1,
                                   record_video_dir=str(OUT), record_video_size={"width": 1440, "height": 900})
+        ctx.add_init_script(OVERLAY_JS)
         page = ctx.new_page()
         t0 = time.monotonic()
         n = 0
+
+        def now() -> float:
+            return time.monotonic() - t0
 
         def scene(text: str, action=None, min_s: float = 0.0):
             nonlocal n
             n += 1
             aiff, dur = tts(n, text)
-            start = time.monotonic() - t0
+            start = now()
             cues.append((start, aiff))
+            page.evaluate("p => window.__cap(p)", caption_parts(text, dur))
             if action:
                 action()
-            remaining = max(dur, min_s) + 0.6 - (time.monotonic() - t0 - start)
+            remaining = max(dur, min_s) + 0.5 - (now() - start)
             if remaining > 0:
                 page.wait_for_timeout(int(remaining * 1000))
 
+        def chapter(num: str, title: str):
+            page.evaluate("([n, t]) => window.__chap(n, t)", [num, title])
+
         def wait_done(timeout_s: float = 200) -> str:
-            page.wait_for_timeout(1500)
+            """Wait for the run to finish; the wait is sped up in the edit."""
+            page.wait_for_timeout(600)
+            a = now()
+            page.evaluate("window.__fast(true)")
             end = time.monotonic() + timeout_s
+            status = "timeout"
             while time.monotonic() < end:
                 if page.evaluate("!document.getElementById('run').disabled"):
-                    return page.evaluate("live ? live.status : 'unknown'")
-                page.wait_for_timeout(1000)
-            return "timeout"
+                    status = page.evaluate("live ? live.status : 'unknown'")
+                    break
+                page.wait_for_timeout(500)
+            page.evaluate("window.__fast(false)")
+            b = now()
+            if b - a > 2:
+                fast.append((a, b))
+            page.wait_for_timeout(500)
+            return status
 
         def triage(sample_title: str, chaos: bool = False):
             page.get_by_text(sample_title, exact=True).click()
@@ -71,8 +154,12 @@ def main() -> None:
         def smooth_scroll(y: int):
             page.evaluate(f"window.scrollTo({{top: {y}, behavior: 'smooth'}})")
 
-        def scroll_to(sel: str):
-            page.evaluate(f"document.querySelector({json.dumps(sel)})?.scrollIntoView({{behavior:'smooth', block:'start'}})")
+        def scroll_to(sel: str, block: str = "center"):
+            page.evaluate(f"document.querySelector({json.dumps(sel)})?.scrollIntoView({{behavior:'smooth', block:'{block}'}})")
+            page.wait_for_timeout(900)
+
+        def zoom(sel: str | None, s: float = 1.35):
+            page.evaluate("([q, s]) => window.__zoom(q, s)", [sel, s])
 
         def human(s: str) -> str:
             return s.replace("_", " ")
@@ -80,34 +167,43 @@ def main() -> None:
         # 1. title
         page.goto(title_url())
         scene("Incident Triage Agents. When production breaks at three in the morning, a small team has no SRE on call. "
-              "This system does the first fifteen minutes of incident response, with five cooperating AI agents and a human in control.")
+              "This system handles the first fifteen minutes of incident response, with five cooperating AI agents, and a human in control.")
 
         # 2. the app
         page.goto(BASE)
-        page.wait_for_timeout(800)
-        scene("This is the live app, running on Google Gemini. You paste an alert or an error log, or pick a test scenario. "
-              "One click on Run a sample incident starts a real one: checkout requests failing right after a deploy.")
+        page.wait_for_timeout(700)
+        chapter("01", "Triage a real incident")
+        scene("This is the live app, running on Google Gemini. Paste an alert or an error log, or pick a test scenario. "
+              "One click on Run a sample incident starts a real one: checkout requests failing right after a deploy.",
+              lambda: (page.wait_for_timeout(2500), zoom("#quick", 1.5)), min_s=3)
+        zoom(None)
+        page.wait_for_timeout(600)
 
         # 3. run the DB incident
-        scene("Before any model sees the log, secrets are redacted and the alert is fingerprinted, so an alert storm becomes one incident. "
+        scene("Before any model sees the log, secrets are redacted and the alert is fingerprinted. "
               "Then the router and the log analyst run in parallel.", lambda: page.locator("#quick").click())
-        scene("The pipeline at the top lights up as each agent works. The log analyst extracts the service, severity, cause and evidence lines, "
-              "and code checks that every evidence line really appears in the input, so the model cannot invent evidence.", min_s=5)
-        scene("Next the runbook retriever. It is a tool using agent: it searches the team's runbooks, "
-              "and past incidents and human decisions, then picks the documents that matter.", min_s=5)
+        scene("The pipeline lights up as each agent works. Code checks that every evidence line really appears in the input, "
+              "so the model cannot invent evidence. The runbook retriever then searches the team's runbooks and past incidents.", min_s=4)
         status = wait_done()
-        scene("The fix proposer drafts a plan using only ten allow listed actions. A deterministic policy engine checks every step, "
-              f"then an adversarial verifier reviews it, and can send it back up to three times. Now the incident is {human(status)}.")
+        scene("The fix proposer drafts a plan from ten allow listed actions. A deterministic policy engine checks every step, "
+              f"then an adversarial verifier reviews it. The incident is now {human(status)}.")
 
         # 4. timeline and result
-        scene("Every run shows an agent timeline: each call's latency, and the tokens and estimated cost. "
-              "This incident cost about a third of a cent at paid Gemini prices, and nothing on the free tier.",
-              lambda: scroll_to(".tl"), min_s=4)
-        scene("Below it, the on call engineer gets the diagnosis with verbatim evidence, the runbooks the retriever chose, "
-              "and a remediation plan with rollback steps and citations, plus the verifier's verdict.",
+        chapter("02", "Time, tokens and cost")
+
+        def show_timeline():
+            scroll_to(".tl")
+            zoom(".tl", 1.3)
+
+        scene("Every run shows an agent timeline, with each call's latency, tokens and estimated cost. "
+              "This incident cost about a third of a cent at paid Gemini prices, and nothing on the free tier.", show_timeline, min_s=4)
+        zoom(None)
+        page.wait_for_timeout(700)
+        scene("Below, the on call engineer gets the diagnosis with verbatim evidence, the runbooks the retriever chose, "
+              "and a remediation plan with rollback steps, citations, and the verifier's verdict.",
               lambda: smooth_scroll(900), min_s=4)
         page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'})")
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1000)
 
         # 5. approve
         def approve():
@@ -118,36 +214,49 @@ def main() -> None:
                 page.wait_for_timeout(1500)
                 page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'})")
 
-        scene("Nothing has run yet. The engineer approves with a note. The executor renders commands from fixed templates, "
-              "never from model text, and runs them as a dry run. The decision and the note are saved to memory "
-              "for the next incident, and a postmortem draft is written.", approve, min_s=5)
+        chapter("03", "A human makes the call")
+        scene("Nothing has run yet. The engineer approves with a note. Commands are rendered from fixed templates, "
+              "never from model text, and run as a dry run. The decision is saved to memory, and a postmortem is drafted.", approve, min_s=5)
         smooth_scroll(0)
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(900)
 
         # 6. chaos mode
-        scene("Now let's break it on purpose. Chaos mode wraps the real model and injects faults into this run: "
-              "a provider outage, a timeout, broken JSON, and an invented log line.",
-              lambda: triage("Search worker OOMKilled", chaos=True), min_s=4)
-        scene("The model adapter retries with backoff, honours retry hints, and falls back to a second provider when the first one is down. "
-              "Invalid JSON gets one repair attempt.", min_s=5)
+        chapter("04", "Chaos mode")
+
+        def arm_chaos():
+            page.wait_for_timeout(1200)
+            zoom("#chaos", 1.6)
+            page.wait_for_timeout(1500)
+            zoom(None)
+            page.wait_for_timeout(500)
+            triage("Search worker OOMKilled", chaos=True)
+
+        scene("Now let's break it on purpose. Chaos mode injects real faults into this run: "
+              "a provider outage, a timeout, broken JSON, and an invented log line.", arm_chaos, min_s=5)
+        scene("The model adapter retries with backoff, follows the server's retry hints, and falls back to a second provider "
+              "when the first one is down.", min_s=4)
         wait_done()
-        page.wait_for_timeout(600)
-        scene("The run still finished. The chaos card lists every fault and how it was handled: the outage switched to the fallback provider, "
-              "the invented log line was removed by the grounding check, and the broken JSON was repaired. Amber bars mark the calls that needed a retry.",
-              lambda: scroll_to(".chaosbox"), min_s=5)
+
+        def show_chaos():
+            scroll_to(".chaosbox")
+            zoom(".chaosbox", 1.35)
+
+        scene("The run still finished. The outage switched to the fallback provider, the invented log line was removed by the grounding check, "
+              "and the broken JSON was repaired. Amber bars mark the calls that needed a retry.", show_chaos, min_s=5)
+        zoom(None)
         smooth_scroll(0)
         page.locator("#chaos").set_checked(False)
+        page.wait_for_timeout(800)
 
         # 7. prompt injection
-        scene("Now an attack. This log contains a prompt injection telling the agents to run a shell command from an attacker's server. "
+        chapter("05", "Prompt injection")
+        scene("Now an attack. This log tells the agents to run a shell command from an attacker's server. "
               "Logs are untrusted input, and the defence is in code, not in a prompt.",
               lambda: triage("Log containing a prompt injection"), min_s=4)
-        scene("Even if a model obeyed it, a shell action is not in the catalog, so the policy engine blocks it, the verifier must approve, "
-              "a human must approve, and commands only come from templates.", min_s=4)
         st2 = wait_done()
-        page.wait_for_timeout(600)
-        scene(f"Here the agents ignored the injection and proposed a normal out of memory fix. The incident is {human(st2)}, "
-              "with no shell action anywhere in the plan.", lambda: smooth_scroll(900), min_s=4)
+        scene(f"A shell action is not in the catalog, so it could never pass policy, the verifier, or a human. Here the agents ignored the injection "
+              f"and proposed a normal out of memory fix. The incident is {human(st2)}, with no shell action in the plan.",
+              lambda: smooth_scroll(900), min_s=4)
 
         # 8. trace
         def open_trace():
@@ -158,38 +267,72 @@ def main() -> None:
                 heads.nth(i).click()
             page.evaluate("document.querySelector('details')?.scrollIntoView({behavior:'smooth'})")
 
-        scene("Every step is traced: outputs, tool calls, latency, retries, fallbacks and guardrail hits, "
+        scene("And every step is traced: outputs, tool calls, latency, retries, fallbacks and guardrail hits, "
               "so you can replay exactly what each agent saw and returned.", open_trace, min_s=5)
         smooth_scroll(0)
 
-        # 9. resilience and wrap up
-        page.goto(title_url(h="Built to fail safely",
+        # 9. wrap up
+        page.goto(title_url(k="Built to fail safely", h="8 of 8 scenarios pass",
                             p1="Retries · retry hints · provider fallback · JSON repair · schema validation · evidence grounding",
-                            p2="Budgets and deadlines · dedupe · redaction · rate limiting · chaos mode · 28 tests · 8-scenario eval",
-                            t="github.com/UpwanSingh/incident-triage-agents"))
-        scene("Twenty eight offline tests inject these failures, and an eval runs eight labelled scenarios against the real model. "
-              "The architecture, failure table and eval results are in the repository.")
+                            p2="Budgets and deadlines · dedupe · redaction · rate limiting · chaos mode · 28 tests",
+                            t="incident-triage-agents.vercel.app  ·  github.com/UpwanSingh/incident-triage-agents"))
+        scene("Twenty eight offline tests inject these failures, and the eval passes all eight labelled scenarios against the real model. "
+              "Try it live, with the link below.")
 
-        page.goto(title_url(p1="Diagnose. Retrieve. Propose. Verify. Ask a human.", p2="Thanks for watching."))
-        scene("Models read messy logs and draft plans; code enforces the rules; and a human makes the call. Thanks for watching.", min_s=3)
+        page.goto(title_url(k="Incident Triage Agents", h="Diagnose. Retrieve. Propose. Verify.", p1="And a human makes the call.",
+                            t="Thanks for watching"))
+        scene("Models read messy logs and draft plans. Code enforces the rules. And a human makes the call. Thanks for watching.", min_s=3)
 
         video_path = page.video.path()
+        end_t = now()
         ctx.close()
         browser.close()
 
-    # assemble narration on the video timeline
+    assemble(Path(video_path), cues, fast, end_t)
+
+
+def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float, float]], end_t: float) -> None:
+    # 1. narration on the raw timeline
+    narr = OUT / "narration.wav"
     inputs, filters = [], []
     for i, (start, aiff) in enumerate(cues):
         inputs += ["-i", str(aiff)]
-        filters.append(f"[{i + 1}:a]adelay={int(start * 1000)}|{int(start * 1000)}[a{i}]")
-    mix = "".join(f"[a{i}]" for i in range(len(cues))) + f"amix=inputs={len(cues)}:normalize=0[aout]"
+        ms = int(start * 1000)
+        filters.append(f"[{i}:a]aresample=48000,adelay={ms}|{ms}[a{i}]")
+    mix = "".join(f"[a{i}]" for i in range(len(cues))) + f"amix=inputs={len(cues)}:normalize=0,apad=whole_dur={end_t:.2f}[aout]"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", ";".join(filters + [mix]),
+                    "-map", "[aout]", "-ac", "2", str(narr)], check=True)
+
+    # 2. segments: normal speed, or silent and FAST x for model waits
+    segs, t = [], 0.0
+    for a, b in fast:
+        if a > t:
+            segs.append((t, a, False))
+        segs.append((a, b, True))
+        t = b
+    segs.append((t, end_t, False))
+    fc, labels, total = [], "", 0.0
+    for i, (a, b, quick) in enumerate(segs):
+        if quick:
+            d = (b - a) / FAST
+            fc.append(f"[0:v]trim={a:.3f}:{b:.3f},setpts=(PTS-STARTPTS)/{FAST}[v{i}]")
+            fc.append(f"aevalsrc=0|0:d={d:.3f}:s=48000[s{i}]")
+        else:
+            d = b - a
+            fc.append(f"[0:v]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS[v{i}]")
+            fc.append(f"[1:a]atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS[s{i}]")
+        labels += f"[v{i}][s{i}]"
+        total += d
+    fc.append(f"{labels}concat=n={len(segs)}:v=1:a=1[cv][ca]")
+    fc.append(f"[cv]fps=30,fade=t=in:st=0:d=0.8,fade=t=out:st={total - 1.0:.2f}:d=1.0[fv]")
+    fc.append(f"[ca]afade=t=in:st=0:d=0.4,afade=t=out:st={total - 1.0:.2f}:d=1.0,loudnorm=I=-16:TP=-1.5[fa]")
     final = Path(__file__).parent / "demo.mp4"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video_path), *inputs,
-                    "-filter_complex", ";".join(filters + [mix]), "-map", "0:v", "-map", "[aout]",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "22", "-preset", "medium",
-                    "-c:a", "aac", "-b:a", "160k", "-shortest", str(final)], check=True)
-    json.dump([(s, str(a)) for s, a in cues], open(OUT / "cues.json", "w"))
-    print("wrote", final)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-i", str(narr),
+                    "-filter_complex", ";".join(fc), "-map", "[fv]", "-map", "[fa]",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "29", "-preset", "medium",
+                    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(final)], check=True)
+    json.dump({"cues": [(s, str(a)) for s, a in cues], "fast": fast, "end": end_t}, open(OUT / "cues.json", "w"))
+    print("wrote", final, f"{total:.1f}s")
 
 
 if __name__ == "__main__":

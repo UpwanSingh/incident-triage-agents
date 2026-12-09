@@ -10,7 +10,7 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 | | |
 |---|---|
 | **Live demo** | https://incident-triage-agents.vercel.app (press **▶ Run a sample incident**, then try it again with **Chaos mode** ticked) |
-| **Demo video** | https://youtu.be/JrJhvwzXjBA |
+| **Demo video** | https://youtu.be/_xRja6sR1O0 |
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 
 Built for the Zyrelyx Global AI Hackathon, December 2026.
