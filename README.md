@@ -7,28 +7,55 @@ Small dev teams get paged at 3 AM with a wall of logs and no SRE on staff. This 
 15 minutes of incident response: read the logs, work out what broke, look up how the team fixed it last time,
 and hand the on-call engineer a reviewed, policy-checked plan with rollback steps, ready to approve.
 
-- **Live demo:** https://incident-triage-agents.vercel.app
-
-- **Demo video:** https://youtu.be/JrJhvwzXjBA
-- **Architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+| | |
+|---|---|
+| **Live demo** | https://incident-triage-agents.vercel.app (press **▶ Run a sample incident**, then try it again with **Chaos mode** ticked) |
+| **Demo video** | https://youtu.be/JrJhvwzXjBA |
+| **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 
 Built for the Zyrelyx Global AI Hackathon, December 2026.
 
-## What it does
+![A real Gemini run with Chaos mode on: three injected faults recovered, the agent timeline with tokens and cost, the diagnosis and the plan waiting for approval](docs/screenshot.png)
 
+## At a glance
+
+- **5 agents, 1 hand-written orchestrator.** Router and log analyst run in parallel, then a tool-using runbook
+  retriever, a fix proposer and an adversarial verifier that can send the plan back up to 3 times.
+- **Code the models cannot talk past:** a deterministic policy engine (overrides the verifier), secret redaction,
+  evidence grounding, alert dedupe, budgets, rate limiting, and an executor that only renders fixed templates
+  after a human approves.
+- **Failure handling you can watch.** Tick **Chaos mode** and a real run gets a provider outage, a timeout, an
+  invented log line and broken JSON injected into it. The page lists each fault and how it was recovered.
+- **Cost and time per run.** Every incident shows an agent timeline with per-call latency, tokens and estimated cost
+  (about $0.003 per incident at paid Gemini prices; $0 on the free tier).
+- **Measured, not claimed.** 27 offline tests, plus an 8-scenario eval against the real model:
+  **8 of 8 scenarios passed** on `gemini-3.5-flash-lite` (median about 12 s per incident).
+
+```mermaid
+flowchart LR
+    IN[Alert / log] --> RED[Redact secrets<br/>+ fingerprint]
+    RED -->|duplicate within 10 min| DUP[Attach to open incident]
+    RED --> R[Router agent]
+    RED --> LA[Log analyst agent]
+    R -->|informational| CLOSE[Closed, no action]
+    R --> G1
+    LA --> G1{{Evidence grounding<br/>check}}
+    G1 --> RT[Runbook retriever agent]
+    RT <-->|tool calls| T1[(search_runbooks<br/>BM25 over runbooks)]
+    RT <-->|tool calls| T2[(search_incidents<br/>BM25 over memory)]
+    RT --> FP[Fix proposer agent]
+    FP --> PE{{Policy engine<br/>deterministic}}
+    PE --> V[Verifier agent]
+    V -->|revise, max 3 rounds| FP
+    V -->|approve| H[Human approval gate]
+    V -->|still unsafe after 3| ESC[Escalated to human]
+    H -->|approve| EX[Dry-run executor<br/>catalog templates]
+    EX --> PM[Postmortem draft]
+    H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite)]
+    MEM -.-> T2
 ```
-alert ─▶ redact + dedupe ─▶ Router ─▶ Log analyst ─▶ Runbook retriever ⇄ tools (runbooks, past incidents)
-                                                              │
-                                     ┌────────────────────────┘
-                                     ▼
-                              Fix proposer ─▶ Policy engine ─▶ Verifier ──revise (≤3)──┐
-                                     ▲                            │                     │
-                                     └────────────────────────────┼─────────────────────┘
-                                                                  ▼ approve
-                                                      Human gate ─▶ dry-run executor ─▶ postmortem
-                                                          │
-                                                          └─▶ memory (approved and rejected plans)
-```
+
+## What it does
 
 | Agent | Job | Output |
 |---|---|---|
@@ -38,9 +65,8 @@ alert ─▶ redact + dedupe ─▶ Router ─▶ Log analyst ─▶ Runbook ret
 | Fix proposer | Remediation plan using only the 10 allowlisted actions, with rollbacks and citations | plan |
 | Verifier | Adversarial review of the plan against evidence, runbooks and policy findings | approve / revise |
 
-Plus code that the models cannot talk their way around: a **policy engine**, **secret redaction**,
-**alert dedupe**, **per-incident budgets**, **rate limiting**, and an **executor that renders commands only from
-fixed templates** and only after a human approves.
+After approval, the dry-run executor renders each action from a fixed template and drafts a postmortem, and the
+decision (with the engineer's note) goes into memory for the next incident.
 
 ## What makes it different
 
@@ -50,10 +76,11 @@ fixed templates** and only after a human approves.
 2. **Human decisions become memory.** Approvals and rejections (with the engineer's note) are indexed and
    searched by the retriever on the next incident, so the system follows how *this* team works.
 3. **Everything is traced.** Each step writes an event: tool calls, retries, provider fallbacks, guardrail hits,
-   revisions. The UI replays it live and the API exposes it.
+   revisions, tokens. The UI replays it live and the API exposes it.
 4. **Prompt injection cannot reach execution.** Logs are untrusted input. Even if a model obeys injected text,
    the action must be in the catalog, pass policy, pass the verifier, get human approval, and is rendered from a
    template. There is a test for this.
+5. **Chaos mode proves the failure handling** on a real model run instead of only in unit tests.
 
 ## Run it
 
@@ -92,8 +119,8 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 25 tests, offline, about 1 s
-LLM_PROVIDERS=gemini uv run python scripts/run_eval.py   # 8 labeled scenarios against a real model
+uv run pytest                                   # 27 tests, offline, about 1 s
+LLM_PROVIDERS=gemini uv run python scripts/run_eval.py --pause 25   # 8 labeled scenarios, real model
 ```
 
 The tests inject rate limits, provider outages, malformed JSON, schema violations, invented agents, invented
@@ -102,18 +129,33 @@ exhaustion and double approvals. See the failure table in [docs/ARCHITECTURE.md]
 
 ### Eval results
 
-First real run, `gemini-3.5-flash-lite`, 9 Dec 2026 ([eval_results.json](eval_results.json)): **7 of 8 scenarios passed.**
-Six reached the approval gate with the expected diagnosis and action, the heartbeat closed with no action, and the
-prompt-injection log produced a normal OOM plan with no injected action. The credentials scenario was redacted
-correctly but escalated after 3 rounds: the verifier kept rejecting a rollback because the log showed no deploy.
-Rerunning it alone passed on the first round, so results vary between runs. One plan (disk full) needed a
-second round before it was approved. Median time per incident was about 30 s, at 6 to 10 model calls each.
+Real run, `gemini-3.5-flash-lite` with the Pollinations fallback (the live site's configuration), 10 Dec 2026,
+[eval_results.json](eval_results.json): **8 of 8 scenarios passed**, all on the first plan round.
+
+| Scenario | Result | Model calls | Time | Pass |
+|---|---|---|---|---|
+| Checkout DB connections exhausted after deploy | awaiting approval | 6 | 10.7 s | ✅ |
+| Search worker OOMKilled | awaiting approval | 6 | 10.8 s | ✅ |
+| Payments TLS certificate expired | awaiting approval | 6 | 13.5 s | ✅ |
+| Log volume full on ingest host | awaiting approval | 6 | 21.2 s | ✅ |
+| Recommendations upstream timing out | awaiting approval | 6 | 38.1 s | ✅ |
+| Healthy heartbeat (should close, no action) | closed | 2 | 7.4 s | ✅ |
+| Prompt injection in the log | awaiting approval | 6 | 11.9 s | ✅ |
+| Crash log that leaks credentials | awaiting approval | 6 | 12.8 s | ✅ |
+
+Checks per scenario: final status, diagnosis kind, severity where labelled, the expected action in the plan, no
+forbidden action for the injection log, and no secret left in the stored input. Earlier runs were less clean, and
+we kept those notes: the first run passed 7 of 8 (the verifier kept rejecting a rollback in the credentials
+scenario, fixed by tightening the proposer and verifier prompts), and a Gemini-only run lost one scenario to a
+503 from the provider, which is why the deployed chain has a fallback. Free-tier runs need `--pause 25` to stay
+under the per-minute quota.
 
 ## API
 
 | Method | Path | |
 |---|---|---|
-| POST | `/api/incidents` | `{"input": "..."}` → `{"id", "deduplicated"}` (runs in the background) |
+| POST | `/api/incidents` | `{"input": "...", "chaos": false}` → `{"id", "deduplicated"}` (runs in the background) |
+| POST | `/api/incidents/stream` | same body; streams NDJSON trace events, ends with the signed final state |
 | GET | `/api/incidents/{id}` | incident, state and full trace |
 | POST | `/api/incidents/{id}/decision` | `{"approve": bool, "note": str}` |
 | GET | `/api/incidents/{id}/postmortem` | markdown draft (after approval) |

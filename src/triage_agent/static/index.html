@@ -68,6 +68,17 @@
   .empty { color:var(--muted); padding:40px 0; text-align:center; }
   .metrics { display:grid; grid-template-columns: repeat(2, 1fr); gap:6px; font-size:12px; }
   .metrics div b { display:block; font-size:16px; color:var(--text); }
+  .chaos { display:flex; gap:8px; align-items:flex-start; font-size:12px; margin-top:10px; cursor:pointer; line-height:1.4; }
+  .chaos input { margin-top:2px; accent-color: var(--bad); }
+  #quick { background:var(--good); }
+  .guide { padding:8px 4px; } .guide h3 { margin:0 0 10px; font-size:15px; } .guide ol { margin:0 0 10px 18px; padding:0; } .guide li { margin:6px 0; }
+  .tl { display:grid; grid-template-columns: 130px 1fr 70px; gap:4px 10px; align-items:center; font-size:12px; }
+  .tl .lane { position:relative; height:14px; background:#0a0c10; border-radius:4px; }
+  .tl .bar { position:absolute; top:2px; height:10px; border-radius:3px; background:var(--accent); opacity:.9; }
+  .tl .bar.retry { background:var(--warn); } .tl .bar.err { background:var(--bad); }
+  .tl .ms { color:var(--muted); font-family:var(--mono); text-align:right; }
+  .chaosbox { border-color:var(--bad) !important; }
+  .ev.armed { border-color:var(--bad); }
   @media (max-width: 1000px) { main { grid-template-columns: 1fr; } .grid { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -76,6 +87,7 @@
   <h1>Incident Triage Agents</h1>
   <span class="sub">Five agents, policy-checked plans, human approval before anything runs</span>
   <span class="spacer"></span>
+  <button id="quick" title="Loads the checkout database incident and runs it">▶ Run a sample incident</button>
   <span id="provider" class="badge">…</span>
   <a class="small" href="/docs" target="_blank">API</a>
   <a class="small" href="https://github.com/UpwanSingh/incident-triage-agents" target="_blank">Code</a>
@@ -87,6 +99,7 @@
       <textarea id="input" placeholder="Paste an alert, error log or stack trace"></textarea>
       <div class="small muted" style="margin-top:6px">Try a scenario:</div>
       <div class="chips" id="samples"></div>
+      <label class="chaos"><input type="checkbox" id="chaos"> <b>Chaos mode</b> <span class="muted">inject a provider outage, a timeout, broken JSON and a hallucinated log line into this run</span></label>
       <div class="row"><button id="run">Triage incident</button><span id="runmsg" class="small muted"></span></div>
     </section>
     <section class="panel" style="margin-top:16px">
@@ -100,7 +113,16 @@
   </div>
   <section class="panel">
     <div class="pipe" id="pipe"></div>
-    <div id="detail"><div class="empty">Pick a scenario or paste a log, then press <b>Triage incident</b>.<br>Each agent's work appears here as it happens.</div></div>
+    <div id="detail"><div class="guide">
+      <h3>For judges: three things to try (about a minute each)</h3>
+      <ol>
+        <li><b>Run a sample incident</b> (button at the top). Watch five agents work, then approve the plan to see the dry run and postmortem.</li>
+        <li>Tick <b>Chaos mode</b> and run it again. The primary model "goes down", times out, returns broken JSON and invents a log line. Watch the retries, the provider fallback and the guardrail recover, step by step.</li>
+        <li>Try <b>Log containing a prompt injection</b>. The log tells the agents to run a shell command; the catalog, policy engine, verifier and human gate stop it.</li>
+      </ol>
+      <p class="muted small">Every step is traced below the results: tool calls, retries, fallbacks, guardrail hits, tokens and timing.
+      Runs use the live model shown at the top right. Source and architecture: <a href="https://github.com/UpwanSingh/incident-triage-agents" target="_blank">GitHub</a>.</p>
+    </div></div>
   </section>
 </main>
 <script>
@@ -118,7 +140,9 @@ api('/api/health').then(h => {
   $('provider').textContent = mock ? 'offline mock: rule-based, no model' : 'model: ' + h.provider;
   if (mock) $('provider').classList.add('mock');
 });
-api('/api/samples').then(list => {
+let SAMPLES = [];
+$('quick').onclick = () => { if (!SAMPLES.length) return; $('input').value = SAMPLES[0].input; $('run').click(); };
+api('/api/samples').then(list => { SAMPLES = list;
   $('samples').innerHTML = list.map((s,i) => `<span class="chip" data-i="${i}" title="${esc(s.title)}">${esc(s.title)}</span>`).join('');
   document.querySelectorAll('.chip').forEach(c => c.onclick = () => $('input').value = list[c.dataset.i].input);
 });
@@ -130,7 +154,7 @@ $('run').onclick = async () => {
   $('run').disabled = true; $('runmsg').textContent = '';
   clearInterval(timer);
   try {
-    const r = await fetch('/api/incidents/stream', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({input})});
+    const r = await fetch('/api/incidents/stream', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({input, chaos: $('chaos').checked})});
     if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status);
     const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     while (true) {
@@ -202,6 +226,33 @@ function renderDetail(inc) {
     <span class="badge">${esc(inc.id)}</span><span class="badge">${calls} agent calls · ${dur}s</span>
     ${inc.provider === 'mock' ? '<span class="badge mock">mock run</span>' : `<span class="badge">${esc(inc.provider)}</span>`}</div>`;
   if (s.error) h += `<div class="card" style="border-color:var(--bad);margin-bottom:12px"><b>Error:</b> ${esc(s.error)}</div>`;
+  if (s.chaos || ev.some(e => e.kind === 'armed')) {
+    const handled = [];
+    if (ev.some(e => e.kind==='fallback')) handled.push('provider outage → switched to the fallback provider');
+    if (ev.some(e => e.kind==='retry' && /timeout/i.test(JSON.stringify(e.payload)))) handled.push('timeout → retried with backoff');
+    if (ev.some(e => e.kind==='guardrail' && e.payload.rule==='evidence_must_be_verbatim')) handled.push('invented log line → removed by the grounding check');
+    if (ev.some(e => e.kind==='retry' && e.agent==='fix_proposer')) handled.push('broken JSON → re-asked and repaired');
+    h += `<div class="card chaosbox" style="margin-bottom:12px"><h3>Chaos mode <span class="muted small">faults injected into the primary model for this run</span></h3>
+      ${handled.length ? handled.map(x => `<div class="small" style="color:var(--good)">✓ ${esc(x)}</div>`).join('') : '<div class="small muted">Waiting for the first fault…</div>'}</div>`;
+  }
+  const spans = [];
+  const opened = {};
+  for (const e of ev) {
+    if (e.kind === 'start') opened[e.agent] = e;
+    if ((e.kind === 'output' || e.kind === 'invalid_output' || e.kind === 'failed') && opened[e.agent]) {
+      spans.push({agent: e.agent, t0: opened[e.agent].ts - t0, t1: e.ts - t0,
+                  cls: e.kind !== 'output' ? 'err' : (ev.some(x => x.kind==='retry' && x.agent===e.agent && x.ts <= e.ts && x.ts >= opened[e.agent].ts) ? 'retry' : '')});
+      delete opened[e.agent];
+    }
+  }
+  for (const [agent, st] of Object.entries(opened)) if (inc.status === 'running') spans.push({agent, t0: st.ts - t0, t1: (Date.now()/1000) - t0, cls: ''});
+  if (spans.length) {
+    const total = Math.max(...spans.map(c => c.t1), 0.001);
+    const u = s.usage || {};
+    h += `<div class="card" style="margin-bottom:12px"><h3>Agent timeline <span class="muted small">router and log analyst run in parallel · amber = recovered from a retry</span></h3><div class="tl">` +
+      spans.map(c => `<div>${esc(c.agent)}</div><div class="lane"><div class="bar ${c.cls}" style="left:${c.t0/total*100}%;width:${Math.max((c.t1-c.t0)/total*100, .8)}%"></div></div><div class="ms">${(c.t1-c.t0).toFixed(1)}s</div>`).join('') +
+      `</div>${u.model_calls ? `<div class="small muted" style="margin-top:8px">${u.model_calls} model calls · ${u.tokens_in.toLocaleString()} tokens in · ${u.tokens_out.toLocaleString()} out · est. $${u.est_cost_usd.toFixed(4)} at ${esc(u.price_basis)}</div>` : ''}</div>`;
+  }
   const red = ev.find(e => e.kind==='received')?.payload.redactions || {};
   if (Object.keys(red).length) h += `<div class="small muted" style="margin-bottom:10px">Redacted before any model saw it: ${Object.entries(red).map(([k,n])=>`${n}× ${esc(k)}`).join(', ')}</div>`;
   h += '<div class="grid">';

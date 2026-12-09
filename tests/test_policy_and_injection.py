@@ -69,3 +69,17 @@ def test_json_extraction_tolerates_messy_replies():
     assert _extract_json('{"a": 1}{"b": 2}') == {"a": 1}
     assert _extract_json('Here you go:\n```json\n{"a": {"b": [1, 2]}}\n```') == {"a": {"b": [1, 2]}}
     assert _extract_json('note {not json} then {"ok": true} trailing') == {"ok": True}
+
+
+def test_retry_after_parses_gemini_and_pollinations_bodies():
+    import httpx
+    from triage_agent.llm import _retry_after
+
+    def resp(text, headers=None):
+        return httpx.Response(429, text=text, headers=headers or {})
+
+    assert _retry_after(resp('{"details":[{"retryDelay": "40s"}]}')) == 40
+    assert _retry_after(resp("Please retry in 12.5s.")) == 12.5
+    assert _retry_after(resp("Retry after 45s")) == 45
+    assert _retry_after(resp("", {"retry-after": "7"})) == 7
+    assert _retry_after(resp("nope")) is None

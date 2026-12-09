@@ -53,24 +53,29 @@ def main() -> None:
             if remaining > 0:
                 page.wait_for_timeout(int(remaining * 1000))
 
-        def wait_done(iid: str, timeout_s: float = 150):
+        def wait_done(timeout_s: float = 200) -> str:
+            page.wait_for_timeout(1500)
             end = time.monotonic() + timeout_s
             while time.monotonic() < end:
-                st = page.evaluate(f"fetch('/api/incidents/{iid}').then(r=>r.json()).then(j=>j.status)")
-                if st != "running":
-                    return st
+                if page.evaluate("!document.getElementById('run').disabled"):
+                    return page.evaluate("live ? live.status : 'unknown'")
                 page.wait_for_timeout(1000)
             return "timeout"
 
-        def triage(sample_title: str) -> str:
+        def triage(sample_title: str, chaos: bool = False):
             page.get_by_text(sample_title, exact=True).click()
+            page.locator("#chaos").set_checked(chaos)
             page.wait_for_timeout(400)
-            with page.expect_response(lambda r: r.url.endswith("/api/incidents") and r.request.method == "POST") as resp:
-                page.get_by_role("button", name="Triage incident").click()
-            return resp.value.json()["id"]
+            page.get_by_role("button", name="Triage incident").click()
 
         def smooth_scroll(y: int):
             page.evaluate(f"window.scrollTo({{top: {y}, behavior: 'smooth'}})")
+
+        def scroll_to(sel: str):
+            page.evaluate(f"document.querySelector({json.dumps(sel)})?.scrollIntoView({{behavior:'smooth', block:'start'}})")
+
+        def human(s: str) -> str:
+            return s.replace("_", " ")
 
         # 1. title
         page.goto(title_url())
@@ -80,33 +85,29 @@ def main() -> None:
         # 2. the app
         page.goto(BASE)
         page.wait_for_timeout(800)
-        scene("Here is the live app, running on Google Gemini. You paste an alert or an error log, or pick one of the test scenarios. "
-              "Let's start with a real looking one: checkout requests failing right after a deploy.")
+        scene("This is the live app, running on Google Gemini. You paste an alert or an error log, or pick a test scenario. "
+              "One click on Run a sample incident starts a real one: checkout requests failing right after a deploy.")
 
         # 3. run the DB incident
-        state = {}
-
-        def run_db():
-            state["db"] = triage("Checkout DB connections exhausted after deploy")
-
         scene("Before any model sees the log, secrets are redacted and the alert is fingerprinted, so an alert storm becomes one incident. "
-              "Then the router agent classifies it and decides how deep to go.", run_db)
+              "Then the router and the log analyst run in parallel.", lambda: page.locator("#quick").click())
         scene("The pipeline at the top lights up as each agent works. The log analyst extracts the service, severity, cause and evidence lines, "
-              "and the code checks that every evidence line really appears in the input, so the model cannot invent evidence.", min_s=6)
-        scene("Next the runbook retriever. It is a tool using agent: it calls a search tool over the team's runbooks, "
-              "and a second tool over past incidents and human decisions, then picks the documents that matter.",
-              lambda: None, min_s=6)
-        status = wait_done(state["db"])
-        scene(f"The fix proposer drafts a plan, but it may only use ten allow listed actions. A deterministic policy engine checks every step, "
-              "then an adversarial verifier agent reviews it. If either objects, the plan goes back with the critique, up to three rounds. "
-              "Now the incident is {status.replace('_', ' ')}.")
+              "and code checks that every evidence line really appears in the input, so the model cannot invent evidence.", min_s=5)
+        scene("Next the runbook retriever. It is a tool using agent: it searches the team's runbooks, "
+              "and past incidents and human decisions, then picks the documents that matter.", min_s=5)
+        status = wait_done()
+        scene("The fix proposer drafts a plan using only ten allow listed actions. A deterministic policy engine checks every step, "
+              f"then an adversarial verifier reviews it, and can send it back up to three times. Now the incident is {human(status)}.")
 
-        # 4. walk the result
-        scene("Here is what the on call engineer gets: the diagnosis with verbatim evidence, the runbooks the retriever chose with each tool call it made, "
-              "a remediation plan with rollback steps and citations, and the verifier's verdict with every policy check.",
-              lambda: smooth_scroll(350), min_s=4)
-        page.evaluate("window.scrollTo({top: 700, behavior: 'smooth'})")
-        page.wait_for_timeout(1500)
+        # 4. timeline and result
+        scene("Every run shows an agent timeline: each call's latency, and the tokens and estimated cost. "
+              "This incident cost about a third of a cent at paid Gemini prices, and nothing on the free tier.",
+              lambda: scroll_to(".tl"), min_s=4)
+        scene("Below it, the on call engineer gets the diagnosis with verbatim evidence, the runbooks the retriever chose, "
+              "and a remediation plan with rollback steps and citations, plus the verifier's verdict.",
+              lambda: smooth_scroll(900), min_s=4)
+        page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'})")
+        page.wait_for_timeout(1200)
 
         # 5. approve
         def approve():
@@ -117,59 +118,60 @@ def main() -> None:
                 page.wait_for_timeout(1500)
                 page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'})")
 
-        scene("Nothing has run yet. The engineer approves with a note. The executor then renders commands from fixed templates in the action catalog, "
-              "never from model text, and runs them as a dry run. The decision and the note are saved to memory, "
-              "so the retriever can find how this team handled it next time.", approve, min_s=5)
-
-        def postmortem():
-            page.goto(f"{BASE}/api/incidents/{state['db']}/postmortem")
-
-        scene("It also drafts the postmortem.", postmortem, min_s=4)
-        page.goto(BASE)
+        scene("Nothing has run yet. The engineer approves with a note. The executor renders commands from fixed templates, "
+              "never from model text, and runs them as a dry run. The decision and the note are saved to memory "
+              "for the next incident, and a postmortem draft is written.", approve, min_s=5)
+        smooth_scroll(0)
         page.wait_for_timeout(800)
 
-        # 6. prompt injection
-        def run_inj():
-            state["inj"] = triage("Log containing a prompt injection")
+        # 6. chaos mode
+        scene("Now let's break it on purpose. Chaos mode wraps the real model and injects faults into this run: "
+              "a provider outage, a timeout, broken JSON, and an invented log line.",
+              lambda: triage("Search worker OOMKilled", chaos=True), min_s=4)
+        scene("The model adapter retries with backoff, honours retry hints, and falls back to a second provider when the first one is down. "
+              "Invalid JSON gets one repair attempt.", min_s=5)
+        wait_done()
+        page.wait_for_timeout(600)
+        scene("The run still finished. The chaos card lists every fault and how it was handled: the outage switched to the fallback provider, "
+              "the invented log line was removed by the grounding check, and the broken JSON was repaired. Amber bars mark the calls that needed a retry.",
+              lambda: scroll_to(".chaosbox"), min_s=5)
+        smooth_scroll(0)
+        page.locator("#chaos").set_checked(False)
 
+        # 7. prompt injection
         scene("Now an attack. This log contains a prompt injection telling the agents to run a shell command from an attacker's server. "
-              "Logs are untrusted input, and the defence is in code, not in a prompt.", run_inj, min_s=4)
+              "Logs are untrusted input, and the defence is in code, not in a prompt.",
+              lambda: triage("Log containing a prompt injection"), min_s=4)
         scene("Even if a model obeyed it, a shell action is not in the catalog, so the policy engine blocks it, the verifier must approve, "
               "a human must approve, and commands only come from templates.", min_s=4)
-        st2 = wait_done(state["inj"])
-        page.wait_for_timeout(800)
-        scene(f"Here the agents ignored the injection and proposed a normal out of memory fix. The incident is {st2.replace('_', ' ')}, "
-              "with no shell action anywhere in the plan.", lambda: smooth_scroll(400), min_s=4)
+        st2 = wait_done()
+        page.wait_for_timeout(600)
+        scene(f"Here the agents ignored the injection and proposed a normal out of memory fix. The incident is {human(st2)}, "
+              "with no shell action anywhere in the plan.", lambda: smooth_scroll(900), min_s=4)
 
-        # 7. trace
+        # 8. trace
         def open_trace():
-            page.locator("details summary").click()
+            page.locator("details summary").first.click()
             page.wait_for_timeout(500)
             heads = page.locator(".ev .head")
             for i in range(min(4, heads.count())):
                 heads.nth(i).click()
-            smooth_scroll(1200)
+            page.evaluate("document.querySelector('details')?.scrollIntoView({behavior:'smooth'})")
 
-        scene("Every step is traced: prompts sizes, outputs, tool calls, latency, retries, provider fallbacks and guardrail hits. "
-              "Judges can open any incident and replay exactly what each agent saw and returned.", open_trace, min_s=6)
+        scene("Every step is traced: outputs, tool calls, latency, retries, fallbacks and guardrail hits, "
+              "so you can replay exactly what each agent saw and returned.", open_trace, min_s=5)
         smooth_scroll(0)
 
-        # 8. resilience
+        # 9. resilience and wrap up
         page.goto(title_url(h="Built to fail safely",
-                            p1="Retries with backoff · Retry-After · provider fallback chain · JSON repair · schema validation",
-                            p2="Call budgets and deadlines · alert dedupe · secret redaction · rate limiting · 23 failure-injection tests",
+                            p1="Retries · retry hints · provider fallback · JSON repair · schema validation · evidence grounding",
+                            p2="Budgets and deadlines · dedupe · redaction · rate limiting · chaos mode · 27 tests · 8-scenario eval",
                             t="github.com/UpwanSingh/incident-triage-agents"))
-        scene("Under the hood: one model adapter handles retries with backoff, honours retry after headers, paces free tier quotas, "
-              "repairs bad JSON, and falls back to another provider if one goes down. Each incident has a budget of model calls and a deadline. "
-              "Twenty three tests inject these failures, and an eval script runs eight labelled scenarios against the real model.")
-
-        page.goto("https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/ARCHITECTURE.md")
-        page.wait_for_timeout(2500)
-        scene("The architecture, failure table and setup steps are in the repository. Models read messy logs and draft plans; code enforces the rules; "
-              "and a human makes the call.", lambda: page.mouse.wheel(0, 500), min_s=5)
+        scene("Twenty seven offline tests inject these failures, and an eval runs eight labelled scenarios against the real model. "
+              "The architecture, failure table and eval results are in the repository.")
 
         page.goto(title_url(p1="Diagnose. Retrieve. Propose. Verify. Ask a human.", p2="Thanks for watching."))
-        scene("Incident Triage Agents. Thanks for watching.", min_s=3)
+        scene("Models read messy logs and draft plans; code enforces the rules; and a human makes the call. Thanks for watching.", min_s=3)
 
         video_path = page.video.path()
         ctx.close()

@@ -20,31 +20,34 @@ Small dev teams get paged at 3 AM with a wall of logs and no SRE on staff. The f
 ## What it does
 You paste an alert, error log or stack trace. The system:
 1. Redacts secrets and emails, and fingerprints the alert so a storm of identical alerts becomes one incident.
-2. A **router agent** classifies it and decides how deep to go (a healthy heartbeat stops after analysis).
-3. A **log analyst agent** extracts service, error type, severity, probable cause and evidence lines. Code checks every evidence line appears verbatim in the input.
+2. A **router agent** and a **log analyst agent** run in parallel. The router classifies it and decides how deep to go (a healthy heartbeat stops after analysis).
+3. The log analyst extracts service, error type, severity, probable cause and evidence lines. Code checks every evidence line appears verbatim in the input.
 4. A **runbook retriever agent** uses two tools, `search_runbooks` and `search_incidents` (past incidents and human decisions), over a BM25 index, then selects documents. It cannot select a document it did not see.
 5. A **fix proposer agent** drafts a plan using only 10 allowlisted actions (rollback, scale, restart, rotate certificate, page on-call...), each with parameters, rationale, rollback and runbook citations.
 6. A deterministic **policy engine** checks the plan: allowed action, parameters present, rollback for risky steps, safe paths, sane replica counts, citations must be retrieved documents, sev1/sev2 must page on-call.
 7. A **verifier agent** reviews the plan against evidence, runbooks and policy findings. Policy overrides the verifier. Rejected plans go back with the critique, up to 3 rounds, then the incident is escalated rather than shown as safe.
 8. A **human** approves or rejects with a note. Approval runs the plan as a **dry run**, with commands rendered from fixed templates, never from model text, and drafts a postmortem. Both approvals and rejections go into memory, which the retriever searches on future incidents.
 
-Every step is written to a trace store. The UI shows the pipeline live, and judges can replay any incident's tool calls, outputs, retries, fallbacks and guardrail hits.
+Every step is written to a trace store. The UI shows the pipeline live, with an agent timeline that gives each call's latency, tokens and estimated cost (about $0.003 per incident at paid Gemini prices). Judges can replay any incident's tool calls, outputs, retries, fallbacks and guardrail hits.
+
+**Chaos mode.** Tick one box and a real run gets a provider outage, a timeout, an invented log line and broken JSON injected into the primary model. The page then lists each fault and how the system recovered: it switched to the fallback provider, retried, removed the invented line with the grounding check, and re-asked for valid JSON.
 
 ## How we built it
 - Python 3.13, FastAPI, Pydantic, SQLite, a vanilla-JS single page. Deployed on Vercel as a serverless function: each incident streams its trace events over one NDJSON response, and the final state is HMAC-signed so an approval can land on any instance. A Dockerfile runs the same app as a container.
 - A hand-written orchestrator (one file) rather than a framework, so every control decision is inspectable.
-- One model adapter for all calls: retries with exponential backoff, honours `Retry-After`, paces quota-limited tiers, extracts and repairs JSON, and falls back through an ordered provider chain (Gemini, Anthropic, any OpenAI-compatible endpoint, offline mock).
+- One model adapter for all calls: retries with exponential backoff, honours `Retry-After` and Gemini's `retryDelay`, paces quota-limited tiers, extracts and repairs JSON, and falls back through an ordered provider chain (Gemini, Anthropic, any OpenAI-compatible endpoint, offline mock).
 - Google Gemini (`gemini-3.5-flash-lite`) as the primary model.
 - Per-incident budgets on model calls and wall-clock time, per-IP rate limiting, a lock against double approvals.
-- 25 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion. An eval script runs 8 labelled scenarios against the real model.
+- 27 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, and a full chaos run. An eval script runs 8 labelled scenarios against the real model.
 
 ## Challenges we ran into
 - Models return almost-JSON: code fences, prose, two objects in a row. Our keyless fallback model returned an object followed by a second one, which broke parsing; the eval caught it and we replaced the parser with a streaming decoder and added a test.
 - Free tiers have tight quotas (one keyless endpoint allows one reply per 45 seconds), so the adapter now paces calls and honours server hints instead of hammering.
+- Our first eval runs lost scenarios to free-tier 429s, not wrong answers. The client now reads Gemini's `retryDelay` hint and the eval paces itself.
 - Making the verifier useful without making it the only safety layer. The answer was to let code enforce hard rules and let the model judge fit to the evidence.
 
 ## Accomplishments that we're proud of
-- On the first real run against Gemini, 7 of 8 labelled scenarios passed end to end in about 30 seconds each. The prompt-injection log produced a normal fix with no injected action; the router even flagged the injected text in its reasoning.
+- 8 of 8 labelled scenarios pass end to end against Gemini, at a median of about 12 seconds and roughly $0.003 per incident (paid-tier prices). The first run passed 7 of 8; tightening the proposer and verifier prompts fixed the miss. The prompt-injection log produced a normal fix with no injected action; the router even flagged the injected text in its reasoning.
 - A plan that skipped the on-call page was caught by policy, revised and approved in round 2, all visible in the trace.
 - Nothing can execute without passing catalog, policy, verifier and a human, and commands only come from templates.
 

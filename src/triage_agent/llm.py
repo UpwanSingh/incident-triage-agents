@@ -38,8 +38,12 @@ def _retry_after(r: httpx.Response) -> float | None:
     h = r.headers.get("retry-after")
     if h and h.replace(".", "", 1).isdigit():
         return float(h)
-    m = re.search(r"[Rr]etry after (\d+)\s*s", r.text)
-    return float(m.group(1)) if m else None
+    # Pollinations: "Retry after 45s"; Gemini: "retryDelay": "40s" / "Please retry in 12.3s"
+    for pat in (r"[Rr]etry after (\d+(?:\.\d+)?)\s*s", r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', r"retry in (\d+(?:\.\d+)?)\s*s"):
+        m = re.search(pat, r.text)
+        if m:
+            return float(m.group(1))
+    return None
 
 
 class Provider(Protocol):
@@ -54,6 +58,22 @@ class CallRecord:
     attempts: int
     latency_ms: int
     error: str | None = None
+    tokens_in: int = 0
+    tokens_out: int = 0
+
+
+# Providers report token usage for the call that just finished on this thread.
+_usage = threading.local()
+
+
+def _set_usage(tokens_in: int | None, tokens_out: int | None) -> None:
+    _usage.value = (int(tokens_in or 0), int(tokens_out or 0))
+
+
+def _take_usage() -> tuple[int, int]:
+    v = getattr(_usage, "value", (0, 0))
+    _usage.value = (0, 0)
+    return v
 
 
 def _post(url: str, headers: dict, body: dict, timeout: float) -> dict:
@@ -84,6 +104,8 @@ class GeminiProvider:
         }
         data = _post(url, {"x-goog-api-key": self.api_key}, body, timeout)
         try:
+            u = data.get("usageMetadata", {})
+            _set_usage(u.get("promptTokenCount"), (u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0))
             parts = data["candidates"][0]["content"]["parts"]
             return "".join(p.get("text", "") for p in parts if not p.get("thought"))
         except (KeyError, IndexError) as e:
@@ -106,6 +128,8 @@ class AnthropicProvider:
         headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
         data = _post("https://api.anthropic.com/v1/messages", headers, body, timeout)
         try:
+            u = data.get("usage", {})
+            _set_usage(u.get("input_tokens"), u.get("output_tokens"))
             return "".join(b["text"] for b in data["content"] if b["type"] == "text")
         except (KeyError, TypeError) as e:
             raise LLMError(f"unexpected anthropic response: {str(data)[:300]}") from e
@@ -132,6 +156,8 @@ class OpenAICompatProvider:
         headers = {"authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         data = _post(f"{self.base_url}/chat/completions", headers, body, timeout)
         try:
+            u = data.get("usage") or {}
+            _set_usage(u.get("prompt_tokens"), u.get("completion_tokens"))
             return data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError(f"unexpected response: {str(data)[:300]}") from e
@@ -171,7 +197,9 @@ class MockProvider:
         handler = self.handlers.get(task)
         if handler is None:
             raise LLMError(f"mock has no handler for task {task!r}")
-        return json.dumps(handler(prompt))
+        out = json.dumps(handler(prompt))
+        _set_usage(len(system + prompt) // 4, len(out) // 4)  # rough estimate; no real model
+        return out
 
 
 def _extract_json(text: str) -> dict:
@@ -211,6 +239,12 @@ class LLM:
     max_wait: float = 60.0  # never honour a Retry-After longer than this
     sleep: Callable[[float], None] = time.sleep
     calls: list[CallRecord] = field(default_factory=list)
+    _tl: threading.local = field(default_factory=threading.local, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def last_records(self) -> list[CallRecord]:
+        """Records of the most recent complete_json call made on this thread."""
+        return getattr(self._tl, "records", [])
 
     @property
     def provider(self) -> Provider:
@@ -221,26 +255,34 @@ class LLM:
         return "+".join(p.name for p in self.providers)
 
     def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
+        self._tl.records = mine = []
         errors = []
-        for provider in self.providers:
-            try:
-                return self._with_retries(provider, system, prompt)
-            except LLMError as e:
-                errors.append(f"{provider.name}: {e}")
-        raise LLMError("all providers failed: " + " | ".join(errors))
+        try:
+            for provider in self.providers:
+                try:
+                    return self._with_retries(provider, system, prompt, mine)
+                except LLMError as e:
+                    errors.append(f"{provider.name}: {e}")
+            raise LLMError("all providers failed: " + " | ".join(errors))
+        finally:
+            with self._lock:
+                self.calls.extend(mine)
 
-    def _with_retries(self, provider: Provider, system: str, prompt: str) -> dict[str, Any]:
+    def _with_retries(self, provider: Provider, system: str, prompt: str, mine: list[CallRecord]) -> dict[str, Any]:
         last: Exception | None = None
         start = time.monotonic()
         throttle = _throttle_for(provider)
         wait = 0.0
+        t_in = t_out = 0
         for attempt in range(1, self.max_attempts + 1):
             try:
                 if throttle:
                     throttle.wait()
                 raw = provider.generate(system, prompt, self.timeout)
+                ui, uo = _take_usage()
+                t_in, t_out = t_in + ui, t_out + uo
                 result = _extract_json(raw)
-                self.calls.append(CallRecord(provider.name, attempt, _ms(start)))
+                mine.append(CallRecord(provider.name, attempt, _ms(start), None, t_in, t_out))
                 return result
             except TransientError as e:
                 last = e
@@ -254,7 +296,7 @@ class LLM:
             if attempt < self.max_attempts:
                 self.sleep(max(wait, self.backoff * 2 ** (attempt - 1)))
                 wait = 0.0
-        self.calls.append(CallRecord(provider.name, attempt, _ms(start), str(last)))
+        mine.append(CallRecord(provider.name, attempt, _ms(start), str(last), t_in, t_out))
         raise LLMError(f"gave up after {attempt} attempt(s): {last}")
 
 

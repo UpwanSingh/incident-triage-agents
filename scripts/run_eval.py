@@ -47,6 +47,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
     ap.add_argument("--out", default="eval_results.json")
+    ap.add_argument("--pause", type=float, default=0, help="seconds between scenarios (free-tier rate limits)")
     args = ap.parse_args()
     load_dotenv()
     scenarios = json.loads(SCENARIOS.read_text())
@@ -55,7 +56,9 @@ def main() -> None:
         scenarios = [s for s in scenarios if s["id"] in keep]
     orch = Orchestrator(LLM(providers_from_env()), Store())
     rows = []
-    for sc in scenarios:
+    for i, sc in enumerate(scenarios):
+        if i and args.pause:
+            time.sleep(args.pause)
         t0 = time.monotonic()
         iid, _ = orch.start(sc["input"])
         inc = orch.run(iid)

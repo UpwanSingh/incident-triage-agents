@@ -24,7 +24,9 @@ import os
 import hashlib
 import json
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from pydantic import ValidationError
@@ -52,10 +54,30 @@ def fingerprint(text: str) -> str:
     return hashlib.sha256(" ".join(t.split()).encode()).hexdigest()[:16]
 
 
+PRICE_IN_PER_M = float(os.environ.get("PRICE_IN_PER_M", "0.30"))    # USD, gemini-3.5-flash-lite paid tier list price
+PRICE_OUT_PER_M = float(os.environ.get("PRICE_OUT_PER_M", "2.50"))
+
+
+def usage_summary(calls) -> dict[str, Any]:
+    t_in = sum(c.tokens_in for c in calls)
+    t_out = sum(c.tokens_out for c in calls)
+    return {"model_calls": len(calls), "tokens_in": t_in, "tokens_out": t_out,
+            "est_cost_usd": round(t_in / 1e6 * PRICE_IN_PER_M + t_out / 1e6 * PRICE_OUT_PER_M, 5),
+            "price_basis": f"${PRICE_IN_PER_M}/M in, ${PRICE_OUT_PER_M}/M out (paid-tier list price; free tier costs $0)"}
+
+
 class RunContext:
-    def __init__(self, orch: "Orchestrator", iid: str):
+    def __init__(self, orch: "Orchestrator", iid: str, chaos: bool = False):
         self.iid, self.store = iid, orch.store
-        self.llm = dataclasses.replace(orch.llm, calls=[])  # per-run call log and budget
+        providers = list(orch.llm.providers)
+        self.chaos = None
+        if chaos:
+            from .chaos import ChaosProvider
+
+            self.chaos = providers[0] = ChaosProvider(providers[0])
+        # per-run call log, budget and (in chaos mode) fault-injecting primary provider
+        self.llm = dataclasses.replace(orch.llm, providers=providers, calls=[],
+                                       _tl=threading.local(), _lock=threading.Lock())
         self.deadline = time.monotonic() + orch.deadline_s
         self.max_calls = orch.max_calls
 
@@ -85,11 +107,14 @@ class Orchestrator:
                              {"chars": len(clean), "redactions": counts, "fingerprint": fp})
         return iid, False
 
-    def run(self, iid: str) -> dict[str, Any]:
+    def run(self, iid: str, chaos: bool = False) -> dict[str, Any]:
         inc = self.store.get_incident(iid)
         assert inc is not None
-        ctx = RunContext(self, iid)
-        state: dict[str, Any] = {"raw_input": inc["raw_input"], "results": {}}
+        ctx = RunContext(self, iid, chaos)
+        state: dict[str, Any] = {"raw_input": inc["raw_input"], "results": {}, "chaos": chaos}
+        if chaos:
+            ctx.trace("chaos", "armed", plan={k: v for k, v in ctx.chaos.plan.items()},
+                      note="faults will be injected into the primary model provider for this run")
         try:
             status = self._pipeline(ctx, state)
         except LLMError as e:
@@ -97,6 +122,10 @@ class Orchestrator:
             state["error"] = str(e)
             ctx.trace("orchestrator", "failed", error=str(e))
         state["model_calls"] = [dataclasses.asdict(c) for c in ctx.llm.calls]
+        state["usage"] = usage_summary(ctx.llm.calls)
+        if ctx.chaos:
+            state["chaos_injected"] = ctx.chaos.injected
+        ctx.trace("orchestrator", "usage", **state["usage"])
         self.store.update_incident(iid, status=status, state=state)
         return self.store.get_incident(iid)  # type: ignore[return-value]
 
@@ -104,7 +133,12 @@ class Orchestrator:
 
     def _pipeline(self, ctx: RunContext, state: dict[str, Any]) -> str:
         state["specialist_menu"] = {n: a.description for n, a in SPECIALISTS.items()}
-        plan = self._call(ctx, ROUTER, state)
+        # The router and the log analyst both read only the raw input, so they run in parallel.
+        # If the router decides on a shallower plan, the analysis is still needed (it always runs).
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_plan = pool.submit(self._call, ctx, ROUTER, state)
+            f_analysis = pool.submit(self._call, ctx, LOG_ANALYST, state)
+            plan, analysis = f_plan.result(), f_analysis.result()
         state.pop("specialist_menu")
         chosen = [s for s in plan["specialists"] if s in SPECIALISTS]
         dropped = [s for s in plan["specialists"] if s not in SPECIALISTS]
@@ -116,7 +150,6 @@ class Orchestrator:
         state["plan"] = {**plan, "specialists": chosen}
         ctx.trace("orchestrator", "plan", specialists=chosen, incident_kind=plan["incident_kind"], reason=plan["reason"])
 
-        analysis = self._call(ctx, LOG_ANALYST, state)
         state["results"][LOG_ANALYST.name] = self._ground_evidence(ctx, analysis, state["raw_input"])
 
         if RETRIEVER.name in chosen:
@@ -203,14 +236,13 @@ class Orchestrator:
                 raise BudgetExceeded(f"model call budget of {ctx.max_calls} exhausted")
             if time.monotonic() > ctx.deadline:
                 raise BudgetExceeded(f"incident deadline of {self.deadline_s}s exceeded")
-            n_before = len(ctx.llm.calls)
             try:
                 raw = ctx.llm.complete_json(agent.system, prompt)
             finally:
-                for c in ctx.llm.calls[n_before:]:
+                served = ctx.llm.last_records()
+                for c in served:
                     if c.attempts > 1 or c.error:
                         ctx.trace(agent.name, "retry", provider=c.provider, attempts=c.attempts, error=c.error)
-                served = ctx.llm.calls[n_before:]
                 if len(served) > 1 or (served and served[-1].provider != ctx.llm.provider.name):
                     ctx.trace(agent.name, "fallback", providers=[c.provider for c in served])
             try:
@@ -222,8 +254,9 @@ class Orchestrator:
                     raise LLMError(f"{agent.name} output failed validation twice") from e
                 prompt += f"\n\nYour previous JSON failed validation: {json.dumps(errs, default=str)}. Fix it."
                 continue
-            last = ctx.llm.calls[-1]
-            ctx.trace(agent.name, "output", output=out, latency_ms=last.latency_ms, provider=last.provider)
+            last = served[-1]
+            ctx.trace(agent.name, "output", output=out, latency_ms=last.latency_ms, provider=last.provider,
+                      tokens_in=sum(c.tokens_in for c in served), tokens_out=sum(c.tokens_out for c in served))
             return out
         raise AssertionError("unreachable")
 

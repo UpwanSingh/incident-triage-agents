@@ -2,13 +2,16 @@
 
 ## Overview
 
+Router and log analyst run in parallel (a thread pool); the retriever waits for both.
+
 ```mermaid
 flowchart LR
     IN[Alert / log] --> RED[Redact secrets<br/>+ fingerprint]
     RED -->|duplicate within 10 min| DUP[Attach to open incident]
     RED --> R[Router agent]
+    RED --> LA[Log analyst agent]
     R -->|informational| CLOSE[Closed, no action]
-    R --> LA[Log analyst agent]
+    R --> G1
     LA --> G1{{Evidence grounding<br/>check}}
     G1 --> RT[Runbook retriever agent]
     RT <-->|tool calls| T1[(search_runbooks<br/>BM25 over runbooks)]
@@ -64,7 +67,7 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 
 | Failure | Handling | Test |
 |---|---|---|
-| 429 / 5xx / timeout | Retry with exponential backoff, honour `Retry-After` (capped at 60 s) | `test_transient_errors_are_retried_and_traced` |
+| 429 / 5xx / timeout | Retry with exponential backoff, honour `Retry-After` or Gemini's `retryDelay` (capped at 60 s) | `test_transient_errors_are_retried_and_traced` |
 | Provider down | Fall through to the next provider in `LLM_PROVIDERS`, traced as `fallback` | `test_provider_fallback` |
 | Quota-limited free tier | Client-side throttle spaces calls across all incidents | `Throttle` in `llm.py` |
 | Malformed JSON | Extract from fences or surrounding prose; else re-ask once | `test_malformed_json_is_retried` |
@@ -77,6 +80,7 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 | Alert storm | Fingerprint dedupe within 10 minutes | `test_duplicate_alerts_are_merged` |
 | Secrets in logs | Redacted before any model call | `test_secrets_are_redacted_before_models` |
 | Abuse of public demo | Per-IP rate limit on incident creation | `test_rate_limit` |
+| All of the above at once | **Chaos mode** (UI checkbox or `"chaos": true`) wraps the primary model and injects an outage, a timeout, an invented log line and broken JSON into a real run; the UI lists each fault and how it was recovered | `test_chaos_mode_recovers_from_every_injected_fault` |
 | Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
 
 ## Scaling path (not built for the demo)

@@ -217,7 +217,7 @@ def test_stream_endpoint_and_cross_instance_decision(make, monkeypatch):
     lines = [_json.loads(l) for l in TestClient(create_app(orch_a)).post("/api/incidents/stream", json={"input": LOG}).text.splitlines()]
     assert lines[0]["type"] == "started" and lines[-1]["type"] == "final"
     kinds = [l["kind"] for l in lines if l["type"] == "event"]
-    assert "tool_call" in kinds and kinds[-1] == "gate"
+    assert "tool_call" in kinds and "gate" in kinds and kinds[-1] == "usage"
     final = lines[-1]
     iid = final["incident"]["id"]
     # a different instance (empty store) receives the decision with the signed snapshot
@@ -229,3 +229,17 @@ def test_stream_endpoint_and_cross_instance_decision(make, monkeypatch):
     orch_c, _ = make()
     r = TestClient(create_app(orch_c)).post(f"/api/incidents/{iid}/decision", json={"approve": True, "snapshot": tampered, "token": final["token"]})
     assert r.status_code == 403
+
+
+def test_chaos_mode_recovers_from_every_injected_fault(make):
+    dead_backup = MockProvider(MOCK_HANDLERS)
+    dead_backup.name = "backup"
+    orch, _ = make(providers=[MockProvider(MOCK_HANDLERS), dead_backup])
+    iid, _ = orch.start(LOG)
+    inc = orch.run(iid, chaos=True)
+    assert inc["status"] == "awaiting_approval"
+    kinds = [e["kind"] for e in events(orch, iid)]
+    assert "armed" in kinds and "fallback" in kinds and "retry" in kinds
+    assert "evidence_must_be_verbatim" in rules(orch, iid)
+    assert {f["fault"] for f in inc["state"]["chaos_injected"]} == {"outage", "timeout", "hallucinate", "bad_json"}
+    assert inc["state"]["usage"]["model_calls"] >= 7

@@ -27,6 +27,7 @@ STATIC = Path(__file__).parent / "static"
 
 class IncidentIn(BaseModel):
     input: str = Field(min_length=1, max_length=MAX_INPUT_CHARS)
+    chaos: bool = False  # inject provider outage, timeout, bad JSON and a hallucination into this run
 
 
 class Decision(BaseModel):
@@ -100,7 +101,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             raise HTTPException(429, "rate limit: try again in a minute")
         iid, dup = orch.start(body.input)
         if not dup:
-            bg.add_task(orch.run, iid)
+            bg.add_task(orch.run, iid, body.chaos)
         return {"id": iid, "deduplicated": dup}
 
     @app.post("/api/incidents/stream")
@@ -120,7 +121,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         def worker():
             try:
                 if not dup:
-                    orch.run(iid)
+                    orch.run(iid, body.chaos)
             finally:
                 q.put(None)
 
