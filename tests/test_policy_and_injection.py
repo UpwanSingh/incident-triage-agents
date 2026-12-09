@@ -61,3 +61,11 @@ def test_bm25_finds_the_right_runbook():
     }
     for q, expected in cases.items():
         assert idx.search(q, 1)[0][0].id == expected, q
+
+
+def test_json_extraction_tolerates_messy_replies():
+    from triage_agent.llm import _extract_json
+
+    assert _extract_json('{"a": 1}{"b": 2}') == {"a": 1}
+    assert _extract_json('Here you go:\n```json\n{"a": {"b": [1, 2]}}\n```') == {"a": {"b": [1, 2]}}
+    assert _extract_json('note {not json} then {"ok": true} trailing') == {"ok": True}

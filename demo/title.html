@@ -1,0 +1,12 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:center;background:#0e1014;color:#e7e9ee;font-family:system-ui,-apple-system,sans-serif;text-align:center}
+h1{font-size:56px;margin:0 0 16px} p{font-size:24px;color:#98a1b0;margin:6px 0;max-width:900px} .tag{margin-top:36px;font-size:18px;color:#7aa7ff}
+</style></head><body>
+<h1 id="h">Incident Triage Agents</h1>
+<p id="p1">Five AI agents that diagnose production incidents, find the runbook, draft a policy-checked fix, and wait for a human.</p>
+<p id="p2"></p>
+<div class="tag" id="t">Zyrelyx Global AI Hackathon · December 2026</div>
+<script>
+const q=new URLSearchParams(location.search);
+for (const k of ['h','p1','p2','t']) if (q.has(k)) document.getElementById(k).textContent=q.get(k);
+</script></body></html>

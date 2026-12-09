@@ -175,20 +175,21 @@ class MockProvider:
 
 
 def _extract_json(text: str) -> dict:
+    """Pull the first JSON object out of a model reply: tolerates code fences, prose around
+    the object, and trailing extra objects or text."""
     text = text.strip()
     fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
     if fence:
         text = fence.group(1).strip()
-    try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start == -1 or end <= start:
-            raise
-        obj = json.loads(text[start : end + 1])
-    if not isinstance(obj, dict):
-        raise json.JSONDecodeError("not an object", text, 0)
-    return obj
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text, m.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    raise json.JSONDecodeError("no JSON object found", text, 0)
 
 
 class BudgetExceeded(LLMError):

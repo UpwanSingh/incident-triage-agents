@@ -20,6 +20,7 @@ returned, retried and why. Guardrails live here in code, not in prompts:
 from __future__ import annotations
 
 import dataclasses
+import os
 import hashlib
 import json
 import re
@@ -37,8 +38,8 @@ from .store import Store
 
 MAX_INPUT_CHARS = 20_000
 MAX_ROUNDS = 3
-MAX_MODEL_CALLS = 20
-DEADLINE_S = 240
+MAX_MODEL_CALLS = int(os.environ.get("MAX_MODEL_CALLS", "20"))
+DEADLINE_S = float(os.environ.get("INCIDENT_DEADLINE_S", "240"))
 DEDUPE_WINDOW_S = 600
 ORDER = [LOG_ANALYST.name, RETRIEVER.name, FIX_PROPOSER.name]
 
