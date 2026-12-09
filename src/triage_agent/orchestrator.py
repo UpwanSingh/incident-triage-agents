@@ -72,9 +72,10 @@ class RunContext:
         providers = list(orch.llm.providers)
         self.chaos = None
         if chaos:
-            from .chaos import ChaosProvider
+            from .chaos import DEFAULT_PLAN, SINGLE_PROVIDER_PLAN, ChaosProvider
 
-            self.chaos = providers[0] = ChaosProvider(providers[0])
+            plan = DEFAULT_PLAN if len(providers) > 1 else SINGLE_PROVIDER_PLAN
+            self.chaos = providers[0] = ChaosProvider(providers[0], plan)
         # per-run call log, budget and (in chaos mode) fault-injecting primary provider
         self.llm = dataclasses.replace(orch.llm, providers=providers, calls=[],
                                        _tl=threading.local(), _lock=threading.Lock())

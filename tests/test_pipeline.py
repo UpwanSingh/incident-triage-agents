@@ -243,3 +243,13 @@ def test_chaos_mode_recovers_from_every_injected_fault(make):
     assert "evidence_must_be_verbatim" in rules(orch, iid)
     assert {f["fault"] for f in inc["state"]["chaos_injected"]} == {"outage", "timeout", "hallucinate", "bad_json"}
     assert inc["state"]["usage"]["model_calls"] >= 7
+
+
+def test_chaos_mode_with_a_single_provider_still_recovers(make):
+    orch, _ = make(providers=[MockProvider(MOCK_HANDLERS)])
+    iid, _ = orch.start(LOG)
+    inc = orch.run(iid, chaos=True)
+    assert inc["status"] == "awaiting_approval"
+    kinds = [e["kind"] for e in events(orch, iid)]
+    assert "fallback" not in kinds and "retry" in kinds
+    assert {f["fault"] for f in inc["state"]["chaos_injected"]} == {"outage", "timeout", "hallucinate", "bad_json"}

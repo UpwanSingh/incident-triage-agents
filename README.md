@@ -28,7 +28,7 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   invented log line and broken JSON injected into it. The page lists each fault and how it was recovered.
 - **Cost and time per run.** Every incident shows an agent timeline with per-call latency, tokens and estimated cost
   (about $0.003 per incident at paid Gemini prices; $0 on the free tier).
-- **Measured, not claimed.** 27 offline tests, plus an 8-scenario eval against the real model:
+- **Measured, not claimed.** 28 offline tests, plus an 8-scenario eval against the real model:
   **8 of 8 scenarios passed** on `gemini-3.5-flash-lite` (median about 12 s per incident).
 
 ```mermaid
@@ -119,7 +119,7 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 27 tests, offline, about 1 s
+uv run pytest                                   # 28 tests, offline, about 1 s
 LLM_PROVIDERS=gemini uv run python scripts/run_eval.py --pause 25   # 8 labeled scenarios, real model
 ```
 

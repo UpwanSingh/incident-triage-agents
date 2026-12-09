@@ -22,6 +22,11 @@ DEFAULT_PLAN: dict[str, list[str]] = {
 }
 
 
+# With no fallback provider configured, a full outage could only fail the run, so inject one
+# 503 instead: the retry path recovers it.
+SINGLE_PROVIDER_PLAN: dict[str, list[str]] = {**DEFAULT_PLAN, "router": ["outage"]}
+
+
 class ChaosProvider:
     def __init__(self, inner: Provider, plan: dict[str, list[str]] | None = None):
         self.inner, self.name = inner, inner.name

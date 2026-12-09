@@ -38,7 +38,7 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - One model adapter for all calls: retries with exponential backoff, honours `Retry-After` and Gemini's `retryDelay`, paces quota-limited tiers, extracts and repairs JSON, and falls back through an ordered provider chain (Gemini, Anthropic, any OpenAI-compatible endpoint, offline mock).
 - Google Gemini (`gemini-3.5-flash-lite`) as the primary model.
 - Per-incident budgets on model calls and wall-clock time, per-IP rate limiting, a lock against double approvals.
-- 27 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, and a full chaos run. An eval script runs 8 labelled scenarios against the real model.
+- 28 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, and a full chaos run. An eval script runs 8 labelled scenarios against the real model.
 
 ## Challenges we ran into
 - Models return almost-JSON: code fences, prose, two objects in a row. Our keyless fallback model returned an object followed by a second one, which broke parsing; the eval caught it and we replaced the parser with a streaming decoder and added a test.

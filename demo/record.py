@@ -165,9 +165,9 @@ def main() -> None:
         # 9. resilience and wrap up
         page.goto(title_url(h="Built to fail safely",
                             p1="Retries · retry hints · provider fallback · JSON repair · schema validation · evidence grounding",
-                            p2="Budgets and deadlines · dedupe · redaction · rate limiting · chaos mode · 27 tests · 8-scenario eval",
+                            p2="Budgets and deadlines · dedupe · redaction · rate limiting · chaos mode · 28 tests · 8-scenario eval",
                             t="github.com/UpwanSingh/incident-triage-agents"))
-        scene("Twenty seven offline tests inject these failures, and an eval runs eight labelled scenarios against the real model. "
+        scene("Twenty eight offline tests inject these failures, and an eval runs eight labelled scenarios against the real model. "
               "The architecture, failure table and eval results are in the repository.")
 
         page.goto(title_url(p1="Diagnose. Retrieve. Propose. Verify. Ask a human.", p2="Thanks for watching."))

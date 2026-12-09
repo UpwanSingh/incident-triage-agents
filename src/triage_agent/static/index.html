@@ -229,6 +229,7 @@ function renderDetail(inc) {
   if (s.chaos || ev.some(e => e.kind === 'armed')) {
     const handled = [];
     if (ev.some(e => e.kind==='fallback')) handled.push('provider outage → switched to the fallback provider');
+    else if (ev.some(e => e.kind==='retry' && e.agent==='router' && /503/.test(JSON.stringify(e.payload)))) handled.push('provider outage (503) → retried with backoff');
     if (ev.some(e => e.kind==='retry' && /timeout/i.test(JSON.stringify(e.payload)))) handled.push('timeout → retried with backoff');
     if (ev.some(e => e.kind==='guardrail' && e.payload.rule==='evidence_must_be_verbatim')) handled.push('invented log line → removed by the grounding check');
     if (ev.some(e => e.kind==='retry' && e.agent==='fix_proposer')) handled.push('broken JSON → re-asked and repaired');
