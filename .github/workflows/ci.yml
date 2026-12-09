@@ -1,0 +1,17 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv sync
+      - name: Offline test suite (mock provider, no keys needed)
+        run: uv run pytest -q
+      - name: Offline eval smoke run (keyword mock baseline)
+        run: LLM_PROVIDERS=mock uv run python scripts/run_eval.py --out /tmp/mock_eval.json

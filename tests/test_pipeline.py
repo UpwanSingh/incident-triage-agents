@@ -194,6 +194,9 @@ def test_api_flow_approval_executes_dry_run_and_feeds_memory(make):
     assert inc["state"]["execution"][0]["command"] == "kubectl rollout undo deployment/checkout-api"
     assert "Postmortem draft" in client.get(f"/api/incidents/{iid}/postmortem").text
     assert client.post(f"/api/incidents/{iid}/decision", json={"approve": False}).status_code == 409
+    vp = inc["state"]["verification_plan"]
+    assert vp["status"] == "pending" and vp["criteria"]
+    assert vp["checks"][0]["command"] == "kubectl rollout status deployment/checkout-api --timeout=120s"
     # the approved incident is now retrievable memory for the next, different alert
     other = LOG.replace("checkout-api", "billing-api")
     iid2 = client.post("/api/incidents", json={"input": other}).json()["id"]
@@ -253,3 +256,75 @@ def test_chaos_mode_with_a_single_provider_still_recovers(make):
     kinds = [e["kind"] for e in events(orch, iid)]
     assert "fallback" not in kinds and "retry" in kinds
     assert {f["fault"] for f in inc["state"]["chaos_injected"]} == {"outage", "timeout", "hallucinate", "bad_json"}
+
+
+def test_verification_closes_the_loop_and_failed_fixes_are_remembered(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = client.post("/api/incidents", json={"input": LOG}).json()["id"]
+    assert client.post(f"/api/incidents/{iid}/verify", json={"passed": True}).status_code == 409  # not approved yet
+    client.post(f"/api/incidents/{iid}/decision", json={"approve": True, "note": "go"})
+    r = client.post(f"/api/incidents/{iid}/verify", json={"passed": False, "note": "errors came back after 5 min"})
+    assert r.json()["status"] == "reopened"
+    inc = client.get(f"/api/incidents/{iid}").json()
+    assert inc["state"]["verification_plan"]["status"] == "failed"
+    assert "errors came back" in client.get(f"/api/incidents/{iid}/postmortem").text
+    assert client.post(f"/api/incidents/{iid}/verify", json={"passed": True}).status_code == 409
+    # the next similar incident sees that this fix did not hold
+    docs = orch._memory_index().docs
+    assert any("FAILED verification" in d.text for d in docs if d.id == f"incident:{iid}")
+
+
+def test_digest_is_traced_and_given_to_the_analyst(make):
+    orch, provider = make()
+    iid, _ = orch.start(LOG)
+    orch.run(iid)
+    d = events(orch, iid, "digest")[0]["payload"]
+    assert d["error_services"] == {"checkout-api": 1} and "too many connections" in d["first_error"]
+
+
+def test_otel_export_follows_genai_conventions(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = client.post("/api/incidents", json={"input": LOG}).json()["id"]
+    spans = client.get(f"/api/incidents/{iid}/otel").json()["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    root = spans[0]
+    assert root["name"] == "invoke_agent triage" and "parentSpanId" not in root
+    names = [s["name"] for s in spans]
+    assert "chat log_analyst" in names and "chat verifier" in names and "execute_tool search_runbooks" in names
+    chat = next(s for s in spans if s["name"] == "chat fix_proposer")
+    keys = {a["key"] for a in chat["attributes"]}
+    assert {"gen_ai.operation.name", "gen_ai.agent.name", "gen_ai.usage.input_tokens"} <= keys
+    assert all(s["traceId"] == root["traceId"] for s in spans)
+    assert all(s.get("parentSpanId") == root["spanId"] for s in spans[1:])
+    assert any(e["name"] == "orchestrator.gate" for e in root["events"])
+    assert "too many connections" not in str(spans)  # no log content in exported spans
+
+
+def test_alertmanager_webhook_creates_an_incident(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    payload = {"status": "firing", "commonLabels": {"severity": "critical"}, "alerts": [
+        {"status": "firing", "labels": {"alertname": "PostgresTooManyConnections", "service": "checkout-api"},
+         "annotations": {"summary": "too many connections for role app", "description": "pool exhausted 20/20"},
+         "startsAt": "2026-12-09T14:02:11Z"},
+        {"status": "resolved", "labels": {"alertname": "Old"}, "startsAt": "2026-12-09T13:00:00Z"}]}
+    r = client.post("/api/webhooks/alertmanager", json=payload).json()
+    assert r["alerts"] == 1
+    inc = client.get(f"/api/incidents/{r['id']}").json()
+    assert "alert=PostgresTooManyConnections" in inc["raw_input"] and "Old" not in inc["raw_input"]
+    assert inc["status"] == "awaiting_approval"
+    assert client.post("/api/webhooks/alertmanager", json={"status": "resolved", "alerts": [
+        {"status": "resolved", "labels": {}}]}).json()["id"] is None
+
+
+def test_otel_export_from_a_signed_snapshot(make, monkeypatch):
+    monkeypatch.setenv("SNAPSHOT_SECRET", "s")
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = client.post("/api/incidents", json={"input": LOG}).json()["id"]
+    sig = client.get(f"/api/incidents/{iid}/signed").json()
+    other = TestClient(create_app(make()[0]))  # a different instance that never saw the run
+    r = other.post("/api/otel", json={"snapshot": sig["snapshot"], "token": sig["token"]})
+    assert r.status_code == 200 and r.json()["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] == "invoke_agent triage"
+    assert other.post("/api/otel", json={"snapshot": sig["snapshot"], "token": "bad"}).status_code == 403

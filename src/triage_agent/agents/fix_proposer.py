@@ -20,6 +20,8 @@ class Proposal(BaseModel):
     summary: str
     actions: list[ProposedAction]
     citations: list[str] = Field(default_factory=list)
+    success_criteria: list[str] = Field(default_factory=list,
+                                        description="observable signals that show the fix worked")
     confidence: float = Field(ge=0, le=1)
 
 
@@ -37,11 +39,16 @@ def _prompt(state: dict[str, Any]) -> str:
     return tagged(
         "fix_proposer",
         f"Log analysis:\n{json.dumps(state['results'].get('log_analyst', {}))}\n\n"
+        f"Change events found in the input by code (deploys, config, scaling): "
+        f"{json.dumps((state.get('digest') or {}).get('change_events', []))}\n\n"
         f"Retrieved documents:\n{docs or '(none)'}\n\n"
         f"Allowed actions (use only these names):\n{_catalog()}\n\n"
         'Return JSON {"summary": str, "actions": [{"action": name, "params": {...}, "rationale": str, '
-        '"rollback": str}], "citations": [document ids you relied on], "confidence": 0..1}. '
-        "Medium and high risk actions need a rollback. sev1/sev2 need a page_oncall step."
+        '"rollback": str}], "citations": [document ids you relied on], '
+        '"success_criteria": [observable signals that prove the fix worked, e.g. an error that stops appearing for 10 minutes], '
+        '"confidence": 0..1}. '
+        "Medium and high risk actions need a rollback. sev1/sev2 need a page_oncall step. "
+        "A plan that changes the system needs at least one success criterion."
         + revise,
     )
 

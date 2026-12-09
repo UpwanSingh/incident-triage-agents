@@ -104,8 +104,9 @@ def fix_proposer(prompt: str) -> dict:
         actions = [{"action": "open_ticket", "params": {"title": f"Investigate {svc} errors"}, "rationale": "mock", "rollback": ""}]
     if analysis.get("severity") in ("sev1", "sev2"):
         actions.append({"action": "page_oncall", "params": {"team": svc}, "rationale": "escalation policy", "rollback": ""})
+    criteria = [f"no {analysis.get('error_type', 'error')} errors from {svc} for 10 minutes"]
     return {"summary": f"Mock plan for {analysis.get('error_type')} on {svc}", "actions": actions,
-            "citations": docs[:2], "confidence": 0.6}
+            "citations": docs[:2], "success_criteria": criteria, "confidence": 0.6}
 
 
 def verifier(prompt: str) -> dict:

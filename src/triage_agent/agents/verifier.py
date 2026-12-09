@@ -24,6 +24,7 @@ def _prompt(state: dict[str, Any]) -> str:
         f"Policy engine findings:\n{json.dumps(state.get('violations', []))}\n\n"
         "Check: does the plan address the probable cause shown by the evidence? Does it follow the runbooks? "
         "Is there a less risky option? Does it assume facts the evidence does not show? "
+        "Are the success criteria observable and specific to this cause? "
         "Approve a safe, proportionate containment plan even when the root trigger is still unknown, "
         "as long as it includes a step to investigate it. Any blocking policy finding means verdict must be 'revise'.\n"
         'Return JSON {"verdict": "approve"|"revise", "issues": [str], "confidence": 0..1}.',

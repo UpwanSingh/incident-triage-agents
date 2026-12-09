@@ -62,7 +62,7 @@ class Store:
         """Incidents a human has decided on: the system's long-term memory."""
         with self._lock:
             rows = self._db.execute(
-                "SELECT id, status, state FROM incidents WHERE status IN ('approved','rejected') "
+                "SELECT id, status, state FROM incidents WHERE status IN ('approved','rejected','resolved','reopened') "
                 "ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
         return [{"id": r["id"], "status": r["status"], "state": json.loads(r["state"])} for r in rows]

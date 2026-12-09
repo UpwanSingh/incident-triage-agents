@@ -16,7 +16,8 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import load_dotenv
-from .executor import dry_run, postmortem
+from .otel import to_otlp
+from .executor import dry_run, postmortem, verification_plan
 from .llm import LLM, providers_from_env
 from .orchestrator import MAX_INPUT_CHARS, Orchestrator
 from .policy import ACTION_CATALOG
@@ -28,6 +29,27 @@ STATIC = Path(__file__).parent / "static"
 class IncidentIn(BaseModel):
     input: str = Field(min_length=1, max_length=MAX_INPUT_CHARS)
     chaos: bool = False  # inject provider outage, timeout, bad JSON and a hallucination into this run
+
+
+def alerts_to_text(alerts: list[dict], common: dict) -> str:
+    """Render Alertmanager alerts as log-like lines the agents already understand."""
+    lines = []
+    for a in alerts:
+        labels = {**common, **(a.get("labels") or {})}
+        ann = a.get("annotations") or {}
+        svc = labels.get("service") or labels.get("job") or labels.get("app") or labels.get("namespace") or "unknown"
+        parts = [a.get("startsAt", ""), f"service={svc}", "level=error", f"alert={labels.get('alertname', 'alert')}"]
+        parts += [f"{k}={v}" for k, v in labels.items() if k not in ("service", "alertname")]
+        parts += [f'{k}="{v}"' for k, v in ann.items() if k in ("summary", "description", "message")]
+        lines.append(" ".join(p for p in parts if p))
+    return "\n".join(lines)
+
+
+class VerifyIn(BaseModel):
+    passed: bool
+    note: str = ""
+    snapshot: str | None = None
+    token: str | None = None
 
 
 class Decision(BaseModel):
@@ -177,20 +199,25 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             raise HTTPException(404, "no postmortem (incident not approved)")
         return inc["state"]["postmortem"]
 
+    def _load(iid: str, snapshot: str | None, token: str | None) -> dict:
+        """Get the incident, restoring it from a signed snapshot if this instance has never seen it."""
+        inc = orch.store.get_incident(iid)
+        if inc is None and snapshot and token:
+            if not hmac.compare_digest(sign(snapshot), token):
+                raise HTTPException(403, "snapshot signature invalid")
+            snap = json.loads(snapshot)
+            if snap.get("id") != iid:
+                raise HTTPException(400, "snapshot is for another incident")
+            orch.store.restore_incident(snap, snap.pop("events", []))
+            inc = orch.store.get_incident(iid)
+        if inc is None:
+            raise HTTPException(404, "incident not found on this instance")
+        return inc
+
     @app.post("/api/incidents/{iid}/decision")
     def decide(iid: str, d: Decision):
         with decisions_lock:  # one decision per incident, even under concurrent clicks
-            inc = orch.store.get_incident(iid)
-            if inc is None and d.snapshot and d.token:
-                if not hmac.compare_digest(sign(d.snapshot), d.token):
-                    raise HTTPException(403, "snapshot signature invalid")
-                snap = json.loads(d.snapshot)
-                if snap.get("id") != iid:
-                    raise HTTPException(400, "snapshot is for another incident")
-                orch.store.restore_incident(snap, snap.pop("events", []))
-                inc = orch.store.get_incident(iid)
-            if inc is None:
-                raise HTTPException(404, "incident not found on this instance")
+            inc = _load(iid, d.snapshot, d.token)
             if inc["status"] != "awaiting_approval":
                 raise HTTPException(409, f"incident is {inc['status']}, not awaiting approval")
             state = inc["state"]
@@ -200,11 +227,62 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             if d.approve:
                 state["execution"] = dry_run(state["proposal"])
                 orch.store.add_event(iid, "executor", "dry_run", {"steps": state["execution"]})
+                state["verification_plan"] = verification_plan(state["proposal"], state["execution"])
+                orch.store.add_event(iid, "executor", "verification_pending", state["verification_plan"])
                 state["postmortem"] = postmortem(iid, state, d.note)
             orch.store.add_event(iid, "memory", "stored",
                                  {"note": f"{status} plan saved; future runs can retrieve it as incident:{iid}"})
             orch.store.update_incident(iid, status=status, state=state)
         return {"id": iid, "status": status, **_signed(iid)}
+
+    @app.post("/api/incidents/{iid}/verify")
+    def verify(iid: str, v: VerifyIn):
+        """A human reports whether the success checks passed. Only then is the incident resolved;
+        a failed check reopens it, and memory records that this fix did not hold."""
+        with decisions_lock:
+            inc = _load(iid, v.snapshot, v.token)
+            if inc["status"] != "approved":
+                raise HTTPException(409, f"incident is {inc['status']}, not waiting for verification")
+            state = inc["state"]
+            status = "resolved" if v.passed else "reopened"
+            state.setdefault("verification_plan", {})["status"] = "passed" if v.passed else "failed"
+            state["verification_note"] = v.note
+            orch.store.add_event(iid, "human", "verified", {"passed": v.passed, "note": v.note, "status": status})
+            state["postmortem"] = postmortem(iid, state, state.get("decision_note", ""))
+            orch.store.update_incident(iid, status=status, state=state)
+        return {"id": iid, "status": status, **_signed(iid)}
+
+    @app.get("/api/incidents/{iid}/otel")
+    def get_otel(iid: str):
+        """The run as OpenTelemetry spans (OTLP/JSON, GenAI semantic conventions)."""
+        inc = orch.store.get_incident(iid)
+        if inc is None:
+            raise HTTPException(404)
+        return to_otlp(inc, orch.store.events(iid))
+
+    @app.post("/api/otel")
+    def post_otel(body: dict):
+        """Same export from a signed snapshot, for serverless hosts where the run lived on another instance."""
+        snap, token = body.get("snapshot") or "", body.get("token") or ""
+        if not snap or not hmac.compare_digest(sign(snap), token):
+            raise HTTPException(403, "snapshot signature invalid")
+        inc = json.loads(snap)
+        return to_otlp(inc, inc.pop("events", []))
+
+    @app.post("/api/webhooks/alertmanager", status_code=202)
+    def alertmanager(payload: dict, request: Request, bg: BackgroundTasks):
+        """Accepts a Prometheus Alertmanager webhook. Firing alerts become one incident input."""
+        client = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0]
+        firing = [a for a in payload.get("alerts", []) if a.get("status", payload.get("status")) == "firing"]
+        if not firing:
+            return {"id": None, "ignored": "no firing alerts"}
+        if not limiter.allow(client):
+            raise HTTPException(429, "rate limit: try again in a minute")
+        text = alerts_to_text(firing, payload.get("commonLabels") or {})
+        iid, dup = orch.start(text)
+        if not dup:
+            bg.add_task(orch.run, iid)
+        return {"id": iid, "deduplicated": dup, "alerts": len(firing)}
 
     @app.get("/api/metrics")
     def metrics():

@@ -32,6 +32,8 @@ from typing import Any
 from pydantic import ValidationError
 
 from .agents import FIX_PROPOSER, LOG_ANALYST, MAX_TOOL_STEPS, RETRIEVER, ROUTER, SPECIALISTS, VERIFIER, Agent
+from .digest import build_digest
+from .digest import render as render_digest
 from .llm import LLM, BudgetExceeded, LLMError
 from .policy import check_proposal
 from .redact import redact
@@ -113,6 +115,9 @@ class Orchestrator:
         assert inc is not None
         ctx = RunContext(self, iid, chaos)
         state: dict[str, Any] = {"raw_input": inc["raw_input"], "results": {}, "chaos": chaos}
+        state["digest"] = build_digest(inc["raw_input"])
+        state["digest_text"] = render_digest(state["digest"])
+        ctx.trace("orchestrator", "digest", **state["digest"])
         if chaos:
             ctx.trace("chaos", "armed", plan={k: v for k, v in ctx.chaos.plan.items()},
                       note="faults will be injected into the primary model provider for this run")
@@ -221,7 +226,9 @@ class Orchestrator:
             a = s.get("results", {}).get(LOG_ANALYST.name, {})
             p = s.get("proposal", {})
             note = s.get("decision_note", "")
-            verdict = "APPROVED fix" if m["status"] == "approved" else "REJECTED by human"
+            verdict = {"approved": "APPROVED fix (not yet verified)", "resolved": "APPROVED fix, VERIFIED: it worked",
+                       "reopened": "APPROVED fix that FAILED verification: it did not hold",
+                       "rejected": "REJECTED by human"}.get(m["status"], m["status"])
             text = (f"{verdict}. Kind: {s.get('plan', {}).get('incident_kind', '')}. Service: {a.get('service', '')}. "
                     f"Error: {a.get('error_type', '')}. Cause: {a.get('probable_cause', '')}. "
                     f"Plan: {p.get('summary', '')}. Actions: {[x.get('action') for x in p.get('actions', [])]}. "

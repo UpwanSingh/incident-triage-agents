@@ -20,6 +20,10 @@ def _prompt(state: dict[str, Any]) -> str:
     return tagged(
         "log_analyst",
         f"Incident input:\n<input>\n{state['raw_input']}\n</input>\n\n"
+        f"Evidence package computed from the input by code (counts and extracts, no interpretation):\n"
+        f"<digest>\n{state.get('digest_text', '(none)')}\n</digest>\n\n"
+        "Use the digest to find the signal in long or noisy input: the first error, change events that "
+        "precede it, and which service errors most. A noisy warning that repeats is not necessarily the cause.\n\n"
         "Return JSON with keys service, error_type, severity (sev1 = outage, sev4 = minor), "
         "probable_cause, evidence (lines copied verbatim from the input), first_seen (timestamp or null).",
     )

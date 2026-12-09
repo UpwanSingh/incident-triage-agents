@@ -5,6 +5,7 @@ Agents can only propose actions from ACTION_CATALOG. Every proposal goes through
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,31 +16,43 @@ class ActionSpec:
     params: tuple[str, ...]
     description: str
     dry_run: str  # template of what the executor would run
+    verify: str = ""  # template of the check that shows the step worked
 
 
 ACTION_CATALOG: dict[str, ActionSpec] = {
     "rollback_deploy": ActionSpec("medium", ("service",), "Roll back the service to its previous release",
-                                  "kubectl rollout undo deployment/{service}"),
+                                  "kubectl rollout undo deployment/{service}",
+                               verify="kubectl rollout status deployment/{service} --timeout=120s"),
     "scale_replicas": ActionSpec("medium", ("service", "replicas"), "Set the replica count",
-                                 "kubectl scale deployment/{service} --replicas={replicas}"),
+                                 "kubectl scale deployment/{service} --replicas={replicas}",
+                               verify="kubectl get deployment/{service} -o jsonpath='{{.status.readyReplicas}}'"),
     "restart_service": ActionSpec("low", ("service",), "Rolling restart of the service",
-                                  "kubectl rollout restart deployment/{service}"),
+                                  "kubectl rollout restart deployment/{service}",
+                               verify="kubectl rollout status deployment/{service} --timeout=120s"),
     "increase_memory_limit": ActionSpec("medium", ("service", "memory"), "Raise the container memory limit",
-                                        "kubectl set resources deployment/{service} --limits=memory={memory}"),
+                                        "kubectl set resources deployment/{service} --limits=memory={memory}",
+                               verify="kubectl get pods -l app={service} -o jsonpath='{{.items[*].status.containerStatuses[*].restartCount}}'"),
     "rotate_certificate": ActionSpec("medium", ("domain",), "Re-issue the TLS certificate",
-                                     "cmctl renew {domain}"),
+                                     "cmctl renew {domain}",
+                               verify="echo | openssl s_client -connect {domain}:443 -servername {domain} 2>/dev/null | openssl x509 -noout -enddate"),
     "clear_disk": ActionSpec("medium", ("host", "path"), "Delete rotated logs / temp files under a safe path",
-                             "ssh {host} 'find {path} -name \"*.gz\" -mtime +2 -delete'"),
+                             "ssh {host} 'find {path} -name \"*.gz\" -mtime +2 -delete'",
+                               verify="ssh {host} 'df -h {path}'"),
     "expand_volume": ActionSpec("high", ("volume", "size"), "Grow a persistent volume (irreversible)",
-                                "kubectl patch pvc {volume} -p '{{\"spec\":{{\"resources\":{{\"requests\":{{\"storage\":\"{size}\"}}}}}}}}'"),
+                                "kubectl patch pvc {volume} -p '{{\"spec\":{{\"resources\":{{\"requests\":{{\"storage\":\"{size}\"}}}}}}}}'",
+                               verify="kubectl get pvc {volume} -o jsonpath='{{.status.capacity.storage}}'"),
     "enable_feature_flag": ActionSpec("low", ("flag",), "Turn on a feature flag (e.g. degraded mode)",
-                                      "flagctl enable {flag}"),
+                                      "flagctl enable {flag}",
+                               verify="flagctl status {flag}"),
     "page_oncall": ActionSpec("low", ("team",), "Page the on-call engineer of a team",
-                              "pagerctl trigger --team {team}"),
-    "open_ticket": ActionSpec("low", ("title",), "Open a follow-up ticket", "ticketctl create --title \"{title}\""),
+                              "pagerctl trigger --team {team}",
+                               verify="pagerctl status --team {team}"),
+    "open_ticket": ActionSpec("low", ("title",), "Open a follow-up ticket", "ticketctl create --title \"{title}\"",
+                               verify="ticketctl list --title \"{title}\""),
 }
 
 SAFE_CLEAR_PATHS = ("/var/log", "/tmp")
+NON_REMEDIATING = {"page_oncall", "open_ticket"}
 MAX_REPLICAS = 50
 
 
@@ -84,15 +97,25 @@ def check_proposal(proposal: dict[str, Any], analysis: dict[str, Any], retrieved
         v.append(Violation("citation_not_retrieved", f"cites documents that were not retrieved: {sorted(unknown)}"))
     if not cites:
         v.append(Violation("no_citations", "proposal cites no runbook or past incident", blocking=False))
+    remediating = [a for a in actions if a.get("action") not in NON_REMEDIATING]
+    if remediating and not [c for c in proposal.get("success_criteria", []) if str(c).strip()]:
+        v.append(Violation("success_criteria_required",
+                           "a plan that changes the system must say how to confirm it worked (success_criteria)"))
     if analysis.get("severity") in ("sev1", "sev2") and not any(a.get("action") == "page_oncall" for a in actions):
         v.append(Violation("escalation_required", f"{analysis.get('severity')} requires a page_oncall step"))
     return v
 
 
-def render_command(action: dict[str, Any]) -> str:
+def render_command(action: dict[str, Any], field: str = "dry_run") -> str:
+    """Render a catalog template. Only parameters are filled in; the command text never comes from a model."""
     spec = ACTION_CATALOG[action["action"]]
-    params = {k: str(v) for k, v in (action.get("params") or {}).items()}
+    params = {k: _shell_safe(str(v)) for k, v in (action.get("params") or {}).items()}
     try:
-        return spec.dry_run.format(**params)
+        return getattr(spec, field).format(**params)
     except KeyError as e:
         return f"# cannot render: missing {e}"
+
+
+def _shell_safe(v: str) -> str:
+    """Parameters are values, not shell: strip characters that could chain or substitute commands."""
+    return re.sub(r"[;&|`$<>\\\n\"']", "", v)[:200]

@@ -8,8 +8,9 @@ Router and log analyst run in parallel (a thread pool); the retriever waits for 
 flowchart LR
     IN[Alert / log] --> RED[Redact secrets<br/>+ fingerprint]
     RED -->|duplicate within 10 min| DUP[Attach to open incident]
-    RED --> R[Router agent]
-    RED --> LA[Log analyst agent]
+    RED --> DG[Evidence package<br/>code, no model]
+    DG --> R[Router agent]
+    DG --> LA[Log analyst agent]
     R -->|informational| CLOSE[Closed, no action]
     R --> G1
     LA --> G1{{Evidence grounding<br/>check}}
@@ -23,6 +24,10 @@ flowchart LR
     V -->|approve| H[Human approval gate]
     V -->|still unsafe after 3| ESC[Escalated to human]
     H -->|approve| EX[Dry-run executor<br/>catalog templates]
+    EX --> VC{{Human checks<br/>success criteria}}
+    VC -->|passed| RES[Resolved]
+    VC -->|did not hold| REO[Reopened]
+    REO -.-> MEM
     EX --> PM[Postmortem draft]
     H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite)]
     MEM -.-> T2
@@ -41,6 +46,8 @@ whole run: prompts sizes, outputs, tool calls, retries, provider fallbacks, guar
 | `policy.py` | Action catalog (10 allowlisted actions with risk levels and parameter specs) and deterministic checks run on every proposal. |
 | `retrieval.py` | BM25 search, written out in ~50 lines, used by the retriever's two tools. |
 | `redact.py` | Removes keys, tokens, passwords, connection-string passwords and emails before any model call. |
+| `digest.py` | Evidence package: deterministic counts and extracts from the input, shown to the analyst and in the UI. |
+| `otel.py` | Exports a run as OpenTelemetry spans (OTLP/JSON, GenAI semantic conventions); prompts and log text are not exported. |
 | `executor.py` | Renders approved actions into commands from fixed templates and runs them as a dry run, then drafts a postmortem. |
 | `store.py` | SQLite: incidents, trace events, memory and metrics. |
 | `main.py` | FastAPI app: REST API, rate limiting, decisions, metrics, the single-page UI. |
@@ -81,6 +88,9 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 | Secrets in logs | Redacted before any model call | `test_secrets_are_redacted_before_models` |
 | Abuse of public demo | Per-IP rate limit on incident creation | `test_rate_limit` |
 | All of the above at once | **Chaos mode** (UI checkbox or `"chaos": true`) wraps the primary model and injects an outage, a timeout, an invented log line and broken JSON into a real run; the UI lists each fault and how it was recovered | `test_chaos_mode_recovers_from_every_injected_fault` |
+| Agent declares a fix done too early | Plans must carry success criteria; each action has a verification template; only a human's "checks passed" resolves the incident, and a failed check reopens it and is stored in memory | `test_verification_closes_the_loop_and_failed_fixes_are_remembered`, `test_plan_that_changes_the_system_needs_success_criteria` |
+| Signal buried in a noisy log | Deterministic evidence package (first error, change events, counts, repeats) given to the analyst | `test_digest_finds_the_signal_in_a_noisy_log` |
+| Shell metacharacters in model-chosen parameters | Parameters are sanitised before they fill a template | `test_template_parameters_cannot_inject_shell` |
 | Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
 
 ## Scaling path (not built for the demo)

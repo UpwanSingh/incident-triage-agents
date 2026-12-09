@@ -8,6 +8,7 @@ sped up 4x, and the video fades in and out.
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
@@ -28,7 +29,7 @@ OVERLAY_JS = r"""
 (() => {
   const css = `
   #__cap{position:fixed;left:50%;bottom:34px;transform:translateX(-50%);max-width:1100px;padding:10px 20px;border-radius:10px;
-    background:rgba(8,10,14,.82);color:#fff;font:600 22px/1.4 -apple-system,system-ui,sans-serif;text-align:center;
+    background:rgba(8,10,14,.82);color:#fff;font:600 26px/1.4 -apple-system,system-ui,sans-serif;text-align:center;
     z-index:2147483647;opacity:0;transition:opacity .25s;pointer-events:none;box-shadow:0 6px 24px rgba(0,0,0,.35)}
   #__chap{position:fixed;left:36px;top:96px;z-index:2147483647;pointer-events:none;opacity:0;transform:translateX(-20px);
     transition:all .45s cubic-bezier(.2,.7,.2,1);font-family:-apple-system,system-ui,sans-serif}
@@ -100,11 +101,29 @@ def main() -> None:
     fast: list[tuple[float, float]] = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        ctx = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1,
-                                  record_video_dir=str(OUT), record_video_size={"width": 1440, "height": 900})
+        # 1920x1080 CSS pixels at 2x density = 3840x2160 frames, captured from Chrome's screencast
+        # (Playwright's own recorder encodes low-bitrate VP8, which looks soft on YouTube).
+        ctx = browser.new_context(viewport={"width": 1920, "height": 1080}, device_scale_factor=2)
         ctx.add_init_script(OVERLAY_JS)
         page = ctx.new_page()
+        frames_dir = OUT / "frames"
+        if frames_dir.exists():
+            for f in frames_dir.glob("*.jpg"):
+                f.unlink()
+        frames_dir.mkdir(exist_ok=True)
+        frames: list[tuple[float, Path]] = []
+        cdp = ctx.new_cdp_session(page)
+
+        def on_frame(ev):
+            fp = frames_dir / f"{len(frames):06d}.jpg"
+            fp.write_bytes(base64.b64decode(ev["data"]))
+            frames.append((ev["metadata"]["timestamp"], fp))
+            cdp.send("Page.screencastFrameAck", {"sessionId": ev["sessionId"]})
+
+        cdp.on("Page.screencastFrame", on_frame)
+        cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 92, "maxWidth": 3840, "maxHeight": 2160})
         t0 = time.monotonic()
+        t0_wall = time.time()
         n = 0
 
         def now() -> float:
@@ -283,12 +302,29 @@ def main() -> None:
                             t="Thanks for watching"))
         scene("Models read messy logs and draft plans. Code enforces the rules. And a human makes the call. Thanks for watching.", min_s=3)
 
-        video_path = page.video.path()
         end_t = now()
+        cdp.send("Page.stopScreencast")
         ctx.close()
         browser.close()
 
-    assemble(Path(video_path), cues, fast, end_t)
+    video_path = frames_to_video(frames, t0_wall, end_t)
+    assemble(video_path, cues, fast, end_t)
+
+
+def frames_to_video(frames: list[tuple[float, Path]], t0_wall: float, end_t: float) -> Path:
+    """Variable-rate screencast frames -> constant 30 fps master aligned with the narration clock."""
+    lst = OUT / "frames.txt"
+    with open(lst, "w") as f:
+        for i, (ts, fp) in enumerate(frames):
+            start = 0.0 if i == 0 else ts - t0_wall
+            nxt = frames[i + 1][0] - t0_wall if i + 1 < len(frames) else end_t
+            f.write(f"file '{fp.resolve()}'\nduration {max(nxt - start, 0.001):.4f}\n")
+        f.write(f"file '{frames[-1][1].resolve()}'\n")
+    master = OUT / "master.mp4"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
+                    "-vf", "scale=3840:2160:flags=lanczos,fps=30", "-c:v", "libx264", "-crf", "12", "-preset", "fast",
+                    "-pix_fmt", "yuv420p", str(master)], check=True)
+    return master
 
 
 def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float, float]], end_t: float) -> None:
@@ -329,7 +365,7 @@ def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float
     final = Path(__file__).parent / "demo.mp4"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-i", str(narr),
                     "-filter_complex", ";".join(fc), "-map", "[fv]", "-map", "[fa]",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "29", "-preset", "medium",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-tune", "stillimage", "-maxrate", "60M", "-bufsize", "120M",
                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(final)], check=True)
     json.dump({"cues": [(s, str(a)) for s, a in cues], "fast": fast, "end": end_t}, open(OUT / "cues.json", "w"))
     print("wrote", final, f"{total:.1f}s")

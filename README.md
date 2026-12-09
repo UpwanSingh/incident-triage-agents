@@ -1,5 +1,7 @@
 # Incident Triage Agents
 
+[![tests](https://github.com/UpwanSingh/incident-triage-agents/actions/workflows/ci.yml/badge.svg)](https://github.com/UpwanSingh/incident-triage-agents/actions/workflows/ci.yml)
+
 **Paste an alert. Five agents diagnose it, find the right runbook, draft a fix, argue about whether it is safe,
 and stop for a human before anything runs.**
 
@@ -12,6 +14,7 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 | **Live demo** | https://incident-triage-agents.vercel.app (press **▶ Run a sample incident**, then try it again with **Chaos mode** ticked) |
 | **Demo video** | https://youtu.be/_xRja6sR1O0 |
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Research and plan** | [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md): what 2026 AI SRE research says, and what we changed because of it |
 
 Built for the Zyrelyx Global AI Hackathon, December 2026.
 
@@ -24,19 +27,28 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
 - **Code the models cannot talk past:** a deterministic policy engine (overrides the verifier), secret redaction,
   evidence grounding, alert dedupe, budgets, rate limiting, and an executor that only renders fixed templates
   after a human approves.
+- **Evidence package first.** Before any model runs, code summarises the input: counts by level and service,
+  the first error, deploys and config changes, repeated messages, HTTP statuses, exceptions. Research shows a good
+  evidence package beats elaborate agent pipelines, and code cannot hallucinate it.
+- **No declaring victory early.** Every plan must state success criteria. Every catalog action has a verification
+  command template. An approved incident stays open until a human confirms the checks passed. A fix that did not
+  hold reopens the incident, and memory records that for next time.
 - **Failure handling you can watch.** Tick **Chaos mode** and a real run gets a provider outage, a timeout, an
   invented log line and broken JSON injected into it. The page lists each fault and how it was recovered.
 - **Cost and time per run.** Every incident shows an agent timeline with per-call latency, tokens and estimated cost
   (about $0.003 per incident at paid Gemini prices; $0 on the free tier).
-- **Measured, not claimed.** 28 offline tests, plus an 8-scenario eval against the real model:
-  **8 of 8 scenarios passed** on `gemini-3.5-flash-lite` (median about 12 s per incident).
+- **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
+  Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
+- **Measured, not claimed.** 36 offline tests, plus a 14-scenario eval against the real model, each run 3 times:
+  EVAL_HEADLINE
 
 ```mermaid
 flowchart LR
     IN[Alert / log] --> RED[Redact secrets<br/>+ fingerprint]
     RED -->|duplicate within 10 min| DUP[Attach to open incident]
-    RED --> R[Router agent]
-    RED --> LA[Log analyst agent]
+    RED --> DG[Evidence package<br/>code, no model]
+    DG --> R[Router agent]
+    DG --> LA[Log analyst agent]
     R -->|informational| CLOSE[Closed, no action]
     R --> G1
     LA --> G1{{Evidence grounding<br/>check}}
@@ -50,6 +62,10 @@ flowchart LR
     V -->|approve| H[Human approval gate]
     V -->|still unsafe after 3| ESC[Escalated to human]
     H -->|approve| EX[Dry-run executor<br/>catalog templates]
+    EX --> VC{{Human checks<br/>success criteria}}
+    VC -->|passed| RES[Resolved]
+    VC -->|did not hold| REO[Reopened]
+    REO -.-> MEM
     EX --> PM[Postmortem draft]
     H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite)]
     MEM -.-> T2
@@ -119,8 +135,8 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 28 tests, offline, about 1 s
-LLM_PROVIDERS=gemini uv run python scripts/run_eval.py --pause 25   # 8 labeled scenarios, real model
+uv run pytest                                   # 36 tests, offline, about 1 s
+LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 3 --pause 20   # 14 scenarios x 3, real model
 ```
 
 The tests inject rate limits, provider outages, malformed JSON, schema violations, invented agents, invented
@@ -159,6 +175,9 @@ under the per-minute quota.
 | GET | `/api/incidents/{id}` | incident, state and full trace |
 | POST | `/api/incidents/{id}/decision` | `{"approve": bool, "note": str}` |
 | GET | `/api/incidents/{id}/postmortem` | markdown draft (after approval) |
+| POST | `/api/incidents/{id}/verify` | `{"passed": bool, "note": str}`: a human confirms the fix worked (resolved) or not (reopened) |
+| GET | `/api/incidents/{id}/otel` | the run as OTLP/JSON spans (`invoke_agent`, `chat`, `execute_tool`; GenAI conventions) |
+| POST | `/api/webhooks/alertmanager` | Prometheus Alertmanager webhook; firing alerts become an incident |
 | GET | `/api/metrics` | counts, latencies, guardrail and retry totals from the trace store |
 | GET | `/api/catalog`, `/api/runbooks`, `/api/samples` | |
 

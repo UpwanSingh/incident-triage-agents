@@ -22,9 +22,19 @@ def dry_run(plan: dict[str, Any]) -> list[dict[str, Any]]:
             "risk": spec.risk,
             "command": render_command(a),
             "rollback": a.get("rollback") or "",
+            "verify": render_command(a, "verify"),
             "status": "dry_run_ok",
         })
     return steps
+
+
+def verification_plan(plan: dict[str, Any], execution: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a human must confirm before the incident counts as resolved (agents never declare victory)."""
+    return {
+        "status": "pending",
+        "criteria": [str(c) for c in plan.get("success_criteria", []) if str(c).strip()],
+        "checks": [{"step": s["step"], "action": s["action"], "command": s["verify"]} for s in execution if s.get("verify")],
+    }
 
 
 def postmortem(incident_id: str, state: dict[str, Any], decision_note: str) -> str:
@@ -54,7 +64,15 @@ _Generated {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}. Draft for human
 
 Approver note: {decision_note or '(none)'}
 
-## Verification
+## How we will know it worked
+{chr(10).join(f"- [ ] {c}" for c in state.get("verification_plan", {}).get("criteria", [])) or "- [ ] (no criteria given)"}
+
+Checks (rendered from catalog templates):
+{chr(10).join(f"    {c['command']}" for c in state.get("verification_plan", {}).get("checks", []))}
+
+## Review
+Human verification: {state.get("verification_plan", {}).get("status", "pending")}{(" (" + state["verification_note"] + ")") if state.get("verification_note") else ""}
+
 Verifier verdict: {v.get('verdict', 'n/a')} after {state.get('rounds', 0)} round(s). Confidence: {v.get('confidence', 'n/a')}.
 
 ## Follow-ups

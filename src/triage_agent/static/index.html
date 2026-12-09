@@ -44,7 +44,7 @@
   @keyframes pulse { 50% { box-shadow:0 0 0 3px rgba(122,167,255,.25) inset; } }
   .statusline { display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap; }
   .status { font-weight:700; font-size:15px; }
-  .status.awaiting_approval { color:var(--warn); } .status.approved, .status.closed { color:var(--good); }
+  .status.awaiting_approval { color:var(--warn); } .status.approved, .status.closed, .status.resolved { color:var(--good); } .status.reopened { color:var(--bad); }
   .status.failed, .status.escalated, .status.rejected { color:var(--bad); } .status.running { color:var(--accent); }
   .grid { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
   .card { background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:12px 14px; min-width:0; }
@@ -128,7 +128,7 @@
 <script>
 const STAGES = [
   ['router','Router'], ['log_analyst','Log analyst'], ['runbook_retriever','Runbook retriever'],
-  ['fix_proposer','Fix proposer'], ['policy','Policy engine'], ['verifier','Verifier'], ['human','Human gate'], ['executor','Dry-run executor']
+  ['fix_proposer','Fix proposer'], ['policy','Policy engine'], ['verifier','Verifier'], ['human','Human gate'], ['executor','Dry-run executor'], ['check','Verified fix']
 ];
 let current = null, timer = null;
 const $ = id => document.getElementById(id);
@@ -172,6 +172,7 @@ function onMsg(m) {
   } else if (m.type === 'event') {
     live.events.push(m);
     if (m.kind === 'plan') live.state.plan = {...m.payload};
+    if (m.kind === 'digest') live.state.digest = m.payload;
     if (m.kind === 'output' && m.agent === 'log_analyst') live.state.results.log_analyst = m.payload.output;
     if (m.kind === 'selected') live.state.documents = m.payload.ids.map(id => ({id, title: id}));
     if (m.kind === 'output' && m.agent === 'fix_proposer') live.state.proposal = m.payload.output;
@@ -198,10 +199,11 @@ function stageState(inc) {
   if (inc.status === 'rejected') st.human = 'err';
   if (chosen) {
     if (!chosen.includes('runbook_retriever')) st.runbook_retriever = 'skip';
-    if (!chosen.includes('fix_proposer')) ['fix_proposer','policy','verifier','human','executor'].forEach(k => st[k]='skip');
+    if (!chosen.includes('fix_proposer')) ['fix_proposer','policy','verifier','human','executor','check'].forEach(k => st[k]='skip');
   }
   if (inc.status === 'failed') { const last = [...ev].reverse().find(e => STAGES.some(s=>s[0]===e.agent)); if (last && st[last.agent]==='active') st[last.agent]='err'; }
   if (inc.status === 'escalated') { st.human = 'err'; }
+  st.check = inc.status === 'approved' ? 'active' : inc.status === 'resolved' ? 'done' : inc.status === 'reopened' ? 'err' : st.check;
   return st;
 }
 
@@ -213,7 +215,7 @@ function renderPipe(inc) {
 renderPipe(null);
 
 const STATUS_TEXT = {
-  running: 'Agents working…', awaiting_approval: 'Waiting for your approval', approved: 'Approved, dry run complete',
+  running: 'Agents working…', awaiting_approval: 'Waiting for your approval', approved: 'Approved and dry-run: confirm the fix worked', resolved: 'Resolved: fix verified by a human', reopened: 'Reopened: the fix did not hold',
   rejected: 'Rejected by human', escalated: 'Escalated: agents could not produce a safe plan', failed: 'Failed', closed: 'Closed: no action needed'
 };
 
@@ -224,7 +226,8 @@ function renderDetail(inc) {
   const calls = ev.filter(e => e.kind === 'output').length;
   let h = `<div class="statusline"><span class="status ${inc.status}">${STATUS_TEXT[inc.status] || inc.status}</span>
     <span class="badge">${esc(inc.id)}</span><span class="badge">${calls} agent calls · ${dur}s</span>
-    ${inc.provider === 'mock' ? '<span class="badge mock">mock run</span>' : `<span class="badge">${esc(inc.provider)}</span>`}</div>`;
+    ${inc.provider === 'mock' ? '<span class="badge mock">mock run</span>' : `<span class="badge">${esc(inc.provider)}</span>`}
+    ${inc.status !== 'running' ? '<a href="#" class="small" onclick="exportOtel(event)" title="Download this run as OpenTelemetry spans (GenAI semantic conventions)">⤓ OpenTelemetry trace</a>' : ''}</div>`;
   if (s.error) h += `<div class="card" style="border-color:var(--bad);margin-bottom:12px"><b>Error:</b> ${esc(s.error)}</div>`;
   if (s.chaos || ev.some(e => e.kind === 'armed')) {
     const handled = [];
@@ -254,6 +257,18 @@ function renderDetail(inc) {
       spans.map(c => `<div>${esc(c.agent)}</div><div class="lane"><div class="bar ${c.cls}" style="left:${c.t0/total*100}%;width:${Math.max((c.t1-c.t0)/total*100, .8)}%"></div></div><div class="ms">${(c.t1-c.t0).toFixed(1)}s</div>`).join('') +
       `</div>${u.model_calls ? `<div class="small muted" style="margin-top:8px">${u.model_calls} model calls · ${u.tokens_in.toLocaleString()} tokens in · ${u.tokens_out.toLocaleString()} out · est. $${u.est_cost_usd.toFixed(4)} at ${esc(u.price_basis)}</div>` : ''}</div>`;
   }
+  const dg = s.digest || ev.find(e => e.kind==='digest')?.payload;
+  if (dg) {
+    const kv = o => Object.entries(o||{}).map(([k,n]) => `${esc(k)} <b>${n}</b>`).join(' · ') || '<span class="muted">none</span>';
+    h += `<div class="card" style="margin-bottom:12px"><h3>Evidence package <span class="muted small">computed by code before any model runs · no interpretation, cannot hallucinate</span></h3>
+      <div class="kv small"><div>Lines</div><div>${dg.lines}${dg.window ? ` · ${esc(dg.window.first)} → ${esc(dg.window.last)}` : ''}</div>
+      <div>Levels</div><div>${kv(dg.levels)}</div><div>Errors by service</div><div>${kv(dg.error_services)}</div>
+      ${Object.keys(dg.exceptions||{}).length ? `<div>Exceptions</div><div>${kv(dg.exceptions)}</div>` : ''}
+      ${Object.keys(dg.http_status||{}).length ? `<div>HTTP status</div><div>${kv(dg.http_status)}</div>` : ''}
+      ${dg.first_error ? `<div>First error</div><div><code>${esc(dg.first_error)}</code></div>` : ''}
+      ${dg.change_events?.length ? `<div>Changes</div><div>${dg.change_events.map(c => `<code>${esc(c)}</code>`).join('<br>')}</div>` : ''}
+      ${dg.repeated?.length ? `<div>Repeats</div><div>${dg.repeated.slice(0,3).map(r => `×${r.count} <code>${esc(r.pattern)}</code>`).join('<br>')}</div>` : ''}</div></div>`;
+  }
   const red = ev.find(e => e.kind==='received')?.payload.redactions || {};
   if (Object.keys(red).length) h += `<div class="small muted" style="margin-bottom:10px">Redacted before any model saw it: ${Object.entries(red).map(([k,n])=>`${n}× ${esc(k)}`).join(', ')}</div>`;
   h += '<div class="grid">';
@@ -274,6 +289,7 @@ function renderDetail(inc) {
       <div style="margin-bottom:6px">${esc(p.summary)}</div>
       ${p.actions.map((x,i) => `<div class="act"><span class="name">${i+1}. ${esc(x.action)}</span> <code class="muted">${esc(JSON.stringify(x.params))}</code>
         <div class="small muted">${esc(x.rationale)}${x.rollback ? ` · rollback: ${esc(x.rollback)}` : ''}</div></div>`).join('')}
+      ${(p.success_criteria||[]).length ? `<div style="margin-top:8px"><b class="small">Success criteria</b>${p.success_criteria.map(c => `<div class="small">☐ ${esc(c)}</div>`).join('')}</div>` : ''}
       <div class="small muted" style="margin-top:6px">Cites: ${(p.citations||[]).map(esc).join(', ') || 'nothing'}</div></div>`;
   }
   if (v) {
@@ -294,6 +310,16 @@ function renderDetail(inc) {
       <pre>${s.execution.map(x => `$ ${esc(x.command)}    # ${esc(x.risk)} risk, ${esc(x.status)}`).join('\n')}</pre>
       <div class="row"><a href="#" onclick="showPM(event)">Open postmortem draft</a></div></div>`;
   }
+  const vp = s.verification_plan;
+  if (vp) {
+    const col = vp.status === 'passed' ? 'var(--good)' : vp.status === 'failed' ? 'var(--bad)' : 'var(--warn)';
+    h += `<div class="card checkbox" style="margin-top:12px;border-color:${col}"><h3>Confirm the fix worked <span class="muted small">agents never declare victory: a human checks, then the incident closes</span></h3>
+      ${vp.criteria.map(c => `<div class="small">${vp.status==='passed'?'☑':'☐'} ${esc(c)}</div>`).join('')}
+      <pre>${vp.checks.map(c => `$ ${esc(c.command)}    # verifies step ${c.step} (${esc(c.action)})`).join('\n')}</pre>
+      ${vp.status === 'pending' ? `<input type="text" id="vnote" placeholder="What did you see? (optional)">
+        <div class="row"><button class="good" id="vpass">Checks passed</button><button class="bad" id="vfail">Fix did not hold</button></div>`
+        : `<div style="color:${col}"><b>${vp.status === 'passed' ? 'Verified: resolved' : 'Failed: reopened, and memory records that this fix did not hold'}</b>${s.verification_note ? ` · ${esc(s.verification_note)}` : ''}</div>`}</div>`;
+  }
   h += `<details ${inc.status==='running'?'open':''}><summary>Full trace · ${ev.length} events</summary>` +
     ev.map(e => `<div class="ev ${e.kind}"><div class="head" onclick="this.parentElement.classList.toggle('open')"><span class="agent">${esc(e.agent)}</span><span class="kind">${esc(e.kind)}</span><span class="t">+${(e.ts-t0).toFixed(2)}s</span></div>
       <pre>${esc(JSON.stringify(e.payload, null, 2))}</pre></div>`).join('') + '</details>';
@@ -301,6 +327,29 @@ function renderDetail(inc) {
   $('detail').innerHTML = h;
   if ($('note') && note) $('note').value = note;
   if ($('approve')) { $('approve').onclick = () => decide(true); $('reject').onclick = () => decide(false); }
+  if ($('vpass')) { $('vpass').onclick = () => verifyFix(true); $('vfail').onclick = () => verifyFix(false); }
+}
+
+async function exportOtel(e) {
+  e.preventDefault();
+  try {
+    const sig = signed[current];
+    const data = sig ? await api('/api/otel', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(sig)})
+                     : await api(`/api/incidents/${current}/otel`);
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'}));
+    const a = document.createElement('a'); a.href = url; a.download = `incident-${current}-otel.json`; a.click();
+  } catch (err) { alert(err.message); }
+}
+
+async function verifyFix(passed) {
+  const note = $('vnote')?.value || '';
+  try {
+    const r = await api(`/api/incidents/${current}/verify`, {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({passed, note, ...(signed[current] || {})})});
+    signed[current] = {snapshot: r.snapshot, token: r.token};
+    live = r.incident; renderPipe(live); renderDetail(live);
+  } catch (e) { alert(e.message); }
+  loadRecent(); loadMetrics();
 }
 
 async function decide(approve) {
