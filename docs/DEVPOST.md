@@ -9,7 +9,7 @@ Incident Triage Agents
 Paste an alert: five AI agents diagnose it, find the runbook, draft a policy-checked fix, argue about whether it is safe, and wait for a human before anything runs.
 
 ## Links
-- Live deployment: LIVE_URL
+- Live deployment: https://incident-triage-agents.vercel.app
 - Code: https://github.com/UpwanSingh/incident-triage-agents
 - Demo video: https://youtu.be/JrJhvwzXjBA
 - Architecture: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/ARCHITECTURE.md

@@ -7,7 +7,7 @@ Small dev teams get paged at 3 AM with a wall of logs and no SRE on staff. This 
 15 minutes of incident response: read the logs, work out what broke, look up how the team fixed it last time,
 and hand the on-call engineer a reviewed, policy-checked plan with rollback steps, ready to approve.
 
-- **Live demo:** _URL added after deployment_
+- **Live demo:** https://incident-triage-agents.vercel.app
 
 - **Demo video:** https://youtu.be/JrJhvwzXjBA
 - **Architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)

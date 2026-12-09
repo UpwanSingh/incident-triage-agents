@@ -5,5 +5,10 @@
       "includeFiles": "src/triage_agent/**"
     }
   },
-  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }]
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index?__p=$1"
+    }
+  ]
 }

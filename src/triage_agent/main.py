@@ -84,6 +84,11 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     def index():
         return FileResponse(STATIC / "index.html")
 
+    @app.exception_handler(404)
+    async def _debug_path(request: Request, exc):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": getattr(exc, "detail", "Not Found"), "path": request.url.path}, status_code=404)
+
     @app.get("/api/health")
     def health():
         return {"ok": True, "provider": orch.llm.name}
