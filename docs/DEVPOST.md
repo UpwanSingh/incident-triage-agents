@@ -11,7 +11,7 @@ Paste an alert: five AI agents diagnose it, find the runbook, draft a policy-che
 ## Links
 - Live deployment: LIVE_URL
 - Code: https://github.com/UpwanSingh/incident-triage-agents
-- Demo video: VIDEO_URL
+- Demo video: https://youtu.be/JrJhvwzXjBA
 - Architecture: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/ARCHITECTURE.md
 
 ## Inspiration
@@ -31,12 +31,12 @@ You paste an alert, error log or stack trace. The system:
 Every step is written to a trace store. The UI shows the pipeline live, and judges can replay any incident's tool calls, outputs, retries, fallbacks and guardrail hits.
 
 ## How we built it
-- Python 3.13, FastAPI, Pydantic, SQLite, a vanilla-JS single page. Docker for deployment.
+- Python 3.13, FastAPI, Pydantic, SQLite, a vanilla-JS single page. Deployed on Vercel as a serverless function: each incident streams its trace events over one NDJSON response, and the final state is HMAC-signed so an approval can land on any instance. A Dockerfile runs the same app as a container.
 - A hand-written orchestrator (one file) rather than a framework, so every control decision is inspectable.
 - One model adapter for all calls: retries with exponential backoff, honours `Retry-After`, paces quota-limited tiers, extracts and repairs JSON, and falls back through an ordered provider chain (Gemini, Anthropic, any OpenAI-compatible endpoint, offline mock).
 - Google Gemini (`gemini-3.5-flash-lite`) as the primary model.
 - Per-incident budgets on model calls and wall-clock time, per-IP rate limiting, a lock against double approvals.
-- 24 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion. An eval script runs 8 labelled scenarios against the real model.
+- 25 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion. An eval script runs 8 labelled scenarios against the real model.
 
 ## Challenges we ran into
 - Models return almost-JSON: code fences, prose, two objects in a row. Our keyless fallback model returned an object followed by a second one, which broke parsing; the eval caught it and we replaced the parser with a streaming decoder and added a test.
@@ -57,7 +57,7 @@ Agents are most useful when the system around them is strict: typed outputs, sma
 - Slack and PagerDuty webhooks as inputs, and auth with per-team runbooks.
 
 ## Built with
-python, fastapi, pydantic, sqlite, gemini, docker, render, javascript, bm25
+python, fastapi, pydantic, sqlite, gemini, vercel, docker, javascript, bm25
 
 ## Third-party code and data
 Libraries: FastAPI, Uvicorn, Pydantic, httpx. Models: Google Gemini API; fallback via the Pollinations text API. Runbooks and scenarios are synthetic examples written for this project. No other code was copied.

@@ -9,8 +9,7 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 
 - **Live demo:** _URL added after deployment_
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/UpwanSingh/incident-triage-agents)
-- **Demo video:** _link added after recording_
+- **Demo video:** https://youtu.be/JrJhvwzXjBA
 - **Architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 Built for the Zyrelyx Global AI Hackathon, December 2026.
@@ -80,10 +79,20 @@ Providers are a fallback chain set by `LLM_PROVIDERS`, for example `gemini,polli
 
 With Docker: `docker build -t triage . && docker run -p 8000:8000 -e GEMINI_API_KEY=... triage`
 
+### Deployment
+
+The live demo runs on Vercel (free tier) as a serverless function (`api/index.py`, `vercel.json`). Serverless hosts
+stop background work once a response is sent, so each incident runs inside one streaming request
+(`POST /api/incidents/stream`, NDJSON): the UI renders every trace event as it arrives. Because the next request
+may land on a different instance, the final incident state is returned with an HMAC signature, and the approval
+request sends it back; a tampered snapshot is rejected (`test_stream_endpoint_and_cross_instance_decision`).
+Incident memory on the free tier is per instance and resets on cold starts. `render.yaml` and the `Dockerfile`
+run the same app as a long-lived container.
+
 ## Test
 
 ```bash
-uv run pytest                                   # 23 tests, offline, about 1 s
+uv run pytest                                   # 25 tests, offline, about 1 s
 LLM_PROVIDERS=gemini uv run python scripts/run_eval.py   # 8 labeled scenarios against a real model
 ```
 
