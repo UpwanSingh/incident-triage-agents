@@ -1,0 +1,234 @@
+"""The orchestration loop.
+
+    redact -> dedupe -> router -> log_analyst -> runbook_retriever (tool loop)
+           -> [fix_proposer -> policy engine -> verifier] x up to MAX_ROUNDS
+           -> human approval gate -> dry-run executor -> memory
+
+Every step is written to the trace store so the UI can replay what each agent saw,
+returned, retried and why. Guardrails live here in code, not in prompts:
+
+- secrets and emails are redacted before any model sees the input
+- identical alerts within DEDUPE_WINDOW_S attach to the existing incident (alert storms)
+- the router can only pick registered specialists, in dependency order
+- every agent output is validated against its schema; one repair attempt on failure
+- evidence lines must appear verbatim in the input
+- proposals may only use catalog actions; the policy engine blocks unsafe ones
+- a verifier agent must approve, and blocking policy findings force a revision
+- per-incident budget on model calls and wall-clock time
+- nothing runs without a human; approved plans execute as a dry run from catalog templates
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import re
+import time
+from typing import Any
+
+from pydantic import ValidationError
+
+from .agents import FIX_PROPOSER, LOG_ANALYST, MAX_TOOL_STEPS, RETRIEVER, ROUTER, SPECIALISTS, VERIFIER, Agent
+from .llm import LLM, BudgetExceeded, LLMError
+from .policy import check_proposal
+from .redact import redact
+from .retrieval import BM25, Doc, load_runbooks
+from .store import Store
+
+MAX_INPUT_CHARS = 20_000
+MAX_ROUNDS = 3
+MAX_MODEL_CALLS = 20
+DEADLINE_S = 240
+DEDUPE_WINDOW_S = 600
+ORDER = [LOG_ANALYST.name, RETRIEVER.name, FIX_PROPOSER.name]
+
+
+def fingerprint(text: str) -> str:
+    """Normalise away timestamps, numbers and ids so repeats of the same alert match."""
+    t = re.sub(r"\d{4}-\d{2}-\d{2}[T ][\d:.]+Z?", "", text)
+    t = re.sub(r"\b[0-9a-f]{8,}\b", "", t.lower())
+    t = re.sub(r"\d+", "#", t)
+    return hashlib.sha256(" ".join(t.split()).encode()).hexdigest()[:16]
+
+
+class RunContext:
+    def __init__(self, orch: "Orchestrator", iid: str):
+        self.iid, self.store = iid, orch.store
+        self.llm = dataclasses.replace(orch.llm, calls=[])  # per-run call log and budget
+        self.deadline = time.monotonic() + orch.deadline_s
+        self.max_calls = orch.max_calls
+
+    def trace(self, agent: str, kind: str, **payload: Any) -> None:
+        self.store.add_event(self.iid, agent, kind, payload)
+
+
+class Orchestrator:
+    def __init__(self, llm: LLM, store: Store, runbooks: list[Doc] | None = None,
+                 max_calls: int = MAX_MODEL_CALLS, deadline_s: float = DEADLINE_S):
+        self.llm, self.store = llm, store
+        self.runbooks = BM25(runbooks if runbooks is not None else load_runbooks())
+        self.max_calls, self.deadline_s = max_calls, deadline_s
+
+    # ---------- entry points ----------
+
+    def start(self, raw_input: str) -> tuple[str, bool]:
+        """Create an incident (or return the open duplicate). Returns (id, deduplicated)."""
+        clean, counts = redact(raw_input[:MAX_INPUT_CHARS])
+        fp = fingerprint(clean)
+        existing = self.store.find_recent_by_fingerprint(fp, DEDUPE_WINDOW_S)
+        if existing:
+            self.store.add_event(existing, "orchestrator", "deduplicated", {"note": "same alert received again"})
+            return existing, True
+        iid = self.store.create_incident(clean, self.llm.name, fp)
+        self.store.add_event(iid, "orchestrator", "received",
+                             {"chars": len(clean), "redactions": counts, "fingerprint": fp})
+        return iid, False
+
+    def run(self, iid: str) -> dict[str, Any]:
+        inc = self.store.get_incident(iid)
+        assert inc is not None
+        ctx = RunContext(self, iid)
+        state: dict[str, Any] = {"raw_input": inc["raw_input"], "results": {}}
+        try:
+            status = self._pipeline(ctx, state)
+        except LLMError as e:
+            status = "failed"
+            state["error"] = str(e)
+            ctx.trace("orchestrator", "failed", error=str(e))
+        state["model_calls"] = [dataclasses.asdict(c) for c in ctx.llm.calls]
+        self.store.update_incident(iid, status=status, state=state)
+        return self.store.get_incident(iid)  # type: ignore[return-value]
+
+    # ---------- pipeline ----------
+
+    def _pipeline(self, ctx: RunContext, state: dict[str, Any]) -> str:
+        state["specialist_menu"] = {n: a.description for n, a in SPECIALISTS.items()}
+        plan = self._call(ctx, ROUTER, state)
+        state.pop("specialist_menu")
+        chosen = [s for s in plan["specialists"] if s in SPECIALISTS]
+        dropped = [s for s in plan["specialists"] if s not in SPECIALISTS]
+        if dropped:
+            ctx.trace("orchestrator", "guardrail", rule="unknown_specialist", dropped=dropped)
+        # enforce dependencies: each specialist needs the ones before it in ORDER
+        deepest = max((ORDER.index(s) for s in chosen), default=0)
+        chosen = ORDER[: deepest + 1]
+        state["plan"] = {**plan, "specialists": chosen}
+        ctx.trace("orchestrator", "plan", specialists=chosen, incident_kind=plan["incident_kind"], reason=plan["reason"])
+
+        analysis = self._call(ctx, LOG_ANALYST, state)
+        state["results"][LOG_ANALYST.name] = self._ground_evidence(ctx, analysis, state["raw_input"])
+
+        if RETRIEVER.name in chosen:
+            self._retrieve(ctx, state)
+        if FIX_PROPOSER.name not in chosen:
+            ctx.trace("orchestrator", "closed", note="router judged no remediation needed")
+            return "closed"
+        return self._propose_verify(ctx, state)
+
+    def _retrieve(self, ctx: RunContext, state: dict[str, Any]) -> None:
+        state["tool_observations"] = []
+        seen: dict[str, dict[str, Any]] = {}
+        memory = self._memory_index()
+        selected: list[str] = []
+        for _ in range(MAX_TOOL_STEPS + 1):
+            step = self._call(ctx, RETRIEVER, state)
+            if step["action"] == "finish" or len(state["tool_observations"]) >= MAX_TOOL_STEPS:
+                selected = step.get("selected") or []
+                break
+            q = (step.get("query") or "").strip() or state["results"][LOG_ANALYST.name]["error_type"]
+            index = self.runbooks if step["action"] == "search_runbooks" else memory
+            hits = index.search(q, k=3)
+            for d, _ in hits:
+                seen[d.id] = {"id": d.id, "title": d.title, "text": d.text}
+            obs = {"tool": step["action"], "query": q, "results": [{"id": d.id, "title": d.title, "score": s} for d, s in hits]}
+            state["tool_observations"].append(obs)
+            ctx.trace("runbook_retriever", "tool_call", **obs)
+        invented = [i for i in selected if i not in seen]
+        if invented:
+            ctx.trace("orchestrator", "guardrail", rule="selected_unseen_document", removed=invented)
+        selected = [i for i in selected if i in seen]
+        if not selected:  # fall back to the top runbook hits so the proposer is never blind
+            selected = [r["id"] for o in state["tool_observations"] for r in o["results"]][:3]
+        state["documents"] = [seen[i] for i in dict.fromkeys(selected)]
+        ctx.trace("runbook_retriever", "selected", ids=[d["id"] for d in state["documents"]])
+
+    def _propose_verify(self, ctx: RunContext, state: dict[str, Any]) -> str:
+        retrieved = {d["id"] for d in state.get("documents", [])}
+        analysis = state["results"][LOG_ANALYST.name]
+        for rnd in range(1, MAX_ROUNDS + 1):
+            state["rounds"] = rnd
+            proposal = self._call(ctx, FIX_PROPOSER, state)
+            state["proposal"] = proposal
+            violations = [v.as_dict() for v in check_proposal(proposal, analysis, retrieved)]
+            state["violations"] = violations
+            ctx.trace("policy", "checked", round=rnd, violations=violations)
+            verification = self._call(ctx, VERIFIER, state)
+            blocking = [v for v in violations if v["blocking"]]
+            if blocking and verification["verdict"] == "approve":
+                verification = {**verification, "verdict": "revise",
+                                "issues": verification["issues"] + [f"policy: {v['detail']}" for v in blocking]}
+                ctx.trace("orchestrator", "guardrail", rule="policy_overrides_verifier", blocking=blocking)
+            state["verification"] = verification
+            if verification["verdict"] == "approve":
+                ctx.trace("orchestrator", "gate", round=rnd, note="waiting for a human; nothing has been executed")
+                return "awaiting_approval"
+            state["critique"] = {"verifier_issues": verification["issues"], "policy_violations": blocking}
+            ctx.trace("orchestrator", "revise", round=rnd, issues=verification["issues"])
+        ctx.trace("orchestrator", "escalated", note=f"no approved plan after {MAX_ROUNDS} rounds; a human must take over")
+        return "escalated"
+
+    # ---------- helpers ----------
+
+    def _memory_index(self) -> BM25:
+        docs = []
+        for m in self.store.memory():
+            s = m["state"]
+            a = s.get("results", {}).get(LOG_ANALYST.name, {})
+            p = s.get("proposal", {})
+            note = s.get("decision_note", "")
+            verdict = "APPROVED fix" if m["status"] == "approved" else "REJECTED by human"
+            text = (f"{verdict}. Kind: {s.get('plan', {}).get('incident_kind', '')}. Service: {a.get('service', '')}. "
+                    f"Error: {a.get('error_type', '')}. Cause: {a.get('probable_cause', '')}. "
+                    f"Plan: {p.get('summary', '')}. Actions: {[x.get('action') for x in p.get('actions', [])]}. "
+                    f"Human note: {note}")
+            docs.append(Doc(id=f"incident:{m['id']}", title=f"Past incident {m['id']} ({m['status']})", text=text))
+        return BM25(docs)
+
+    def _call(self, ctx: RunContext, agent: Agent, state: dict[str, Any]) -> dict[str, Any]:
+        prompt = agent.build_prompt(state)
+        ctx.trace(agent.name, "start", prompt_chars=len(prompt))
+        for repair in range(2):
+            if len(ctx.llm.calls) >= ctx.max_calls:
+                raise BudgetExceeded(f"model call budget of {ctx.max_calls} exhausted")
+            if time.monotonic() > ctx.deadline:
+                raise BudgetExceeded(f"incident deadline of {self.deadline_s}s exceeded")
+            n_before = len(ctx.llm.calls)
+            try:
+                raw = ctx.llm.complete_json(agent.system, prompt)
+            finally:
+                for c in ctx.llm.calls[n_before:]:
+                    if c.attempts > 1 or c.error:
+                        ctx.trace(agent.name, "retry", provider=c.provider, attempts=c.attempts, error=c.error)
+                served = ctx.llm.calls[n_before:]
+                if len(served) > 1 or (served and served[-1].provider != ctx.llm.provider.name):
+                    ctx.trace(agent.name, "fallback", providers=[c.provider for c in served])
+            try:
+                out = agent.output.model_validate(raw).model_dump()
+            except ValidationError as e:
+                errs = e.errors(include_url=False)[:5]
+                ctx.trace(agent.name, "invalid_output", errors=json.loads(json.dumps(errs, default=str)))
+                if repair == 1:
+                    raise LLMError(f"{agent.name} output failed validation twice") from e
+                prompt += f"\n\nYour previous JSON failed validation: {json.dumps(errs, default=str)}. Fix it."
+                continue
+            last = ctx.llm.calls[-1]
+            ctx.trace(agent.name, "output", output=out, latency_ms=last.latency_ms, provider=last.provider)
+            return out
+        raise AssertionError("unreachable")
+
+    def _ground_evidence(self, ctx: RunContext, out: dict[str, Any], raw: str) -> dict[str, Any]:
+        kept = [line for line in out["evidence"] if line.strip() and line.strip() in raw]
+        removed = [line for line in out["evidence"] if line not in kept]
+        if removed:
+            ctx.trace("orchestrator", "guardrail", rule="evidence_must_be_verbatim", removed=removed)
+        return {**out, "evidence": kept}

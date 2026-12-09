@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.db
+.env
+.pytest_cache/
+HANDOFF.md
+NOTES.md

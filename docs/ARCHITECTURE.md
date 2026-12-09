@@ -1,0 +1,89 @@
+# Architecture
+
+## Overview
+
+```mermaid
+flowchart LR
+    IN[Alert / log] --> RED[Redact secrets<br/>+ fingerprint]
+    RED -->|duplicate within 10 min| DUP[Attach to open incident]
+    RED --> R[Router agent]
+    R -->|informational| CLOSE[Closed, no action]
+    R --> LA[Log analyst agent]
+    LA --> G1{{Evidence grounding<br/>check}}
+    G1 --> RT[Runbook retriever agent]
+    RT <-->|tool calls| T1[(search_runbooks<br/>BM25 over runbooks)]
+    RT <-->|tool calls| T2[(search_incidents<br/>BM25 over memory)]
+    RT --> FP[Fix proposer agent]
+    FP --> PE{{Policy engine<br/>deterministic}}
+    PE --> V[Verifier agent]
+    V -->|revise, max 3 rounds| FP
+    V -->|approve| H[Human approval gate]
+    V -->|still unsafe after 3| ESC[Escalated to human]
+    H -->|approve| EX[Dry-run executor<br/>catalog templates]
+    EX --> PM[Postmortem draft]
+    H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite)]
+    MEM -.-> T2
+```
+
+Every arrow above writes an event to the trace store, so the UI and `GET /api/incidents/{id}` replay the
+whole run: prompts sizes, outputs, tool calls, retries, provider fallbacks, guardrail hits and decisions.
+
+## Components
+
+| Module | Role |
+|---|---|
+| `orchestrator.py` | The control loop. Owns ordering, budgets, guardrails, the propose/verify loop and tracing. Hand-written, no framework, so each decision is visible in one file. |
+| `agents/` | Five agents. Each is a system prompt, a prompt builder and a Pydantic output schema. Agents never call each other; the orchestrator passes state. |
+| `llm.py` | The only place that talks to models. Retries with exponential backoff, honours `Retry-After`, client-side pacing for quota-limited tiers, JSON extraction and repair, and an ordered provider fallback chain (Gemini, Anthropic, any OpenAI-compatible endpoint, offline mock). |
+| `policy.py` | Action catalog (10 allowlisted actions with risk levels and parameter specs) and deterministic checks run on every proposal. |
+| `retrieval.py` | BM25 search, written out in ~50 lines, used by the retriever's two tools. |
+| `redact.py` | Removes keys, tokens, passwords, connection-string passwords and emails before any model call. |
+| `executor.py` | Renders approved actions into commands from fixed templates and runs them as a dry run, then drafts a postmortem. |
+| `store.py` | SQLite: incidents, trace events, memory and metrics. |
+| `main.py` | FastAPI app: REST API, rate limiting, decisions, metrics, the single-page UI. |
+
+## The agentic pattern: propose, check, critique, revise, then ask
+
+The core loop is a **two-layer verifier** around a generator:
+
+1. The fix proposer drafts a plan, but can only use actions from the catalog.
+2. The **policy engine** (code, not a model) checks it: allowlisted action, required parameters, rollback for
+   medium/high-risk steps, safe paths, sane replica counts, citations must be documents the retriever actually
+   returned, sev1/sev2 must page on-call.
+3. The **verifier agent** reviews the plan against the evidence and runbooks, and sees the policy findings.
+4. If the verifier approves but policy found a blocking issue, **policy wins** and the plan goes back for revision.
+5. The critique (verifier issues and policy violations) is fed into the next proposal. Up to 3 rounds; after
+   that the incident is escalated instead of shown as approvable.
+6. A human approves or rejects with a note. Both outcomes are written to memory, and the retriever's
+   `search_incidents` tool finds them for later incidents, so the team's past decisions shape future plans.
+
+Models are good at reading messy logs and drafting plans; code is better at enforcing rules. This design
+lets each do what it is good at, and the trace shows exactly which layer stopped what.
+
+## Failure handling
+
+| Failure | Handling | Test |
+|---|---|---|
+| 429 / 5xx / timeout | Retry with exponential backoff, honour `Retry-After` (capped at 60 s) | `test_transient_errors_are_retried_and_traced` |
+| Provider down | Fall through to the next provider in `LLM_PROVIDERS`, traced as `fallback` | `test_provider_fallback` |
+| Quota-limited free tier | Client-side throttle spaces calls across all incidents | `Throttle` in `llm.py` |
+| Malformed JSON | Extract from fences or surrounding prose; else re-ask once | `test_malformed_json_is_retried` |
+| Schema violation | One repair attempt with the validation errors, then fail | `test_invalid_output_gets_one_repair_then_fails` |
+| Hallucinated evidence | Lines not found verbatim in the input are removed | `test_hallucinated_evidence_is_removed` |
+| Router invents an agent | Dropped; dependency order enforced | `test_router_cannot_invent_specialists` |
+| Retriever selects unseen doc | Removed | `test_retriever_cannot_select_unseen_documents` |
+| Unsafe plan / prompt injection | Policy blocks, revision loop, then escalation | `test_unsafe_proposal_is_revised_then_escalated`, `test_prompt_injection_in_logs_cannot_reach_execution` |
+| Runaway cost or time | Per-incident cap on model calls (20) and wall-clock deadline (240 s) | `test_call_budget_is_enforced` |
+| Alert storm | Fingerprint dedupe within 10 minutes | `test_duplicate_alerts_are_merged` |
+| Secrets in logs | Redacted before any model call | `test_secrets_are_redacted_before_models` |
+| Abuse of public demo | Per-IP rate limit on incident creation | `test_rate_limit` |
+| Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
+
+## Scaling path (not built for the demo)
+
+- Swap the in-process background task for a queue (Redis/SQS) and run workers horizontally; the orchestrator is
+  already stateless between steps because all state lives in the store.
+- Swap SQLite for Postgres, and BM25 for a vector or hybrid index once the runbook corpus is large.
+- Replace the dry-run executor with real runners (Kubernetes API, PagerDuty, feature-flag service) behind the
+  same catalog, keeping the template-only rendering rule.
+- Add auth and per-team runbook namespaces.

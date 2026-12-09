@@ -1,0 +1,313 @@
+"""One adapter for every model call.
+
+Agents never talk to a provider directly. They call `LLM.complete_json`, which
+handles timeouts, retries with backoff on rate limits and transient errors, and
+JSON parsing. Provider is picked by the LLM_PROVIDER env var:
+
+- "mock"      offline, deterministic, rule-based. For tests and keyless demos.
+              The UI labels runs made with it so nothing is passed off as model output.
+- "gemini"    Google Gemini REST API (GEMINI_API_KEY).
+- "anthropic" Anthropic Messages API (ANTHROPIC_API_KEY).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol
+
+import httpx
+
+
+class LLMError(Exception):
+    """A model call failed in a way retries could not fix."""
+
+
+class TransientError(LLMError):
+    """Rate limit, timeout or 5xx: safe to retry. `retry_after` is the server's hint, in seconds."""
+
+    def __init__(self, msg: str, retry_after: float | None = None):
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
+def _retry_after(r: httpx.Response) -> float | None:
+    h = r.headers.get("retry-after")
+    if h and h.replace(".", "", 1).isdigit():
+        return float(h)
+    m = re.search(r"[Rr]etry after (\d+)\s*s", r.text)
+    return float(m.group(1)) if m else None
+
+
+class Provider(Protocol):
+    name: str
+
+    def generate(self, system: str, prompt: str, timeout: float) -> str: ...
+
+
+@dataclass
+class CallRecord:
+    provider: str
+    attempts: int
+    latency_ms: int
+    error: str | None = None
+
+
+def _post(url: str, headers: dict, body: dict, timeout: float) -> dict:
+    try:
+        r = httpx.post(url, headers=headers, json=body, timeout=timeout)
+    except (httpx.TimeoutException, httpx.TransportError) as e:
+        raise TransientError(f"network: {e.__class__.__name__}") from e
+    ra = _retry_after(r) if r.status_code >= 400 else None
+    if r.status_code == 429 or r.status_code >= 500 or (r.status_code == 402 and ra is not None):
+        raise TransientError(f"http {r.status_code} (rate limited)" if ra else f"http {r.status_code}", ra)
+    if r.status_code >= 400:
+        raise LLMError(f"http {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+class GeminiProvider:
+    name = "gemini"
+
+    def __init__(self, api_key: str, model: str):
+        self.api_key, self.model = api_key, model
+
+    def generate(self, system: str, prompt: str, timeout: float) -> str:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+        }
+        data = _post(url, {"x-goog-api-key": self.api_key}, body, timeout)
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        except (KeyError, IndexError) as e:
+            raise LLMError(f"unexpected gemini response: {str(data)[:300]}") from e
+
+
+class AnthropicProvider:
+    name = "anthropic"
+
+    def __init__(self, api_key: str, model: str):
+        self.api_key, self.model = api_key, model
+
+    def generate(self, system: str, prompt: str, timeout: float) -> str:
+        body = {
+            "model": self.model,
+            "max_tokens": 1500,
+            "system": system + "\nRespond with a single JSON object and nothing else.",
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
+        data = _post("https://api.anthropic.com/v1/messages", headers, body, timeout)
+        try:
+            return "".join(b["text"] for b in data["content"] if b["type"] == "text")
+        except (KeyError, TypeError) as e:
+            raise LLMError(f"unexpected anthropic response: {str(data)[:300]}") from e
+
+
+class OpenAICompatProvider:
+    """Any OpenAI-style /chat/completions endpoint. Default: the free, keyless
+    Pollinations endpoint (https://pollinations.ai), so the public demo runs a real model."""
+
+    def __init__(self, base_url: str, model: str, api_key: str | None = None, name: str = "openai_compat",
+                 min_interval: float = 0.0):
+        self.base_url, self.model, self.api_key, self.name = base_url.rstrip("/"), model, api_key, name
+        self.min_interval = min_interval  # client-side pacing for quota-limited free tiers
+
+    def generate(self, system: str, prompt: str, timeout: float) -> str:
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system + "\nRespond with a single JSON object and nothing else."},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.2,
+        }
+        headers = {"authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        data = _post(f"{self.base_url}/chat/completions", headers, body, timeout)
+        try:
+            return data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as e:
+            raise LLMError(f"unexpected response: {str(data)[:300]}") from e
+
+
+class Throttle:
+    """Spaces calls to one provider at least `interval` seconds apart, across all incidents."""
+
+    def __init__(self, interval: float, sleep: Callable[[float], None] = time.sleep):
+        self.interval, self.sleep, self.next_ok = interval, sleep, 0.0
+        self.lock = threading.Lock()
+
+    def wait(self) -> float:
+        with self.lock:
+            now = time.monotonic()
+            delay = max(0.0, self.next_ok - now)
+            self.next_ok = max(now, self.next_ok) + self.interval
+        if delay:
+            self.sleep(delay)
+        return delay
+
+
+class MockProvider:
+    """Rule-based stand-in. Dispatches on the `task` tag agents put in the prompt."""
+
+    name = "mock"
+
+    def __init__(self, handlers: dict[str, Callable[[str], dict]] | None = None):
+        self.handlers = handlers or {}
+        self.fail_next: list[Exception] = []  # failure injection for tests
+
+    def generate(self, system: str, prompt: str, timeout: float) -> str:
+        if self.fail_next:
+            raise self.fail_next.pop(0)
+        m = re.search(r"<task>(\w+)</task>", prompt)
+        task = m.group(1) if m else ""
+        handler = self.handlers.get(task)
+        if handler is None:
+            raise LLMError(f"mock has no handler for task {task!r}")
+        return json.dumps(handler(prompt))
+
+
+def _extract_json(text: str) -> dict:
+    text = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        obj = json.loads(text[start : end + 1])
+    if not isinstance(obj, dict):
+        raise json.JSONDecodeError("not an object", text, 0)
+    return obj
+
+
+class BudgetExceeded(LLMError):
+    """The per-incident cap on model calls was hit."""
+
+
+@dataclass
+class LLM:
+    """Model client with retries, backoff, JSON repair and a provider fallback chain.
+
+    `providers` are tried in order: if one keeps failing (after retries) the next
+    one gets the call, and the switch is recorded so the trace shows it.
+    """
+
+    providers: list[Provider]
+    timeout: float = 45.0
+    max_attempts: int = 3
+    backoff: float = 2.0
+    max_wait: float = 60.0  # never honour a Retry-After longer than this
+    sleep: Callable[[float], None] = time.sleep
+    calls: list[CallRecord] = field(default_factory=list)
+
+    @property
+    def provider(self) -> Provider:
+        return self.providers[0]
+
+    @property
+    def name(self) -> str:
+        return "+".join(p.name for p in self.providers)
+
+    def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
+        errors = []
+        for provider in self.providers:
+            try:
+                return self._with_retries(provider, system, prompt)
+            except LLMError as e:
+                errors.append(f"{provider.name}: {e}")
+        raise LLMError("all providers failed: " + " | ".join(errors))
+
+    def _with_retries(self, provider: Provider, system: str, prompt: str) -> dict[str, Any]:
+        last: Exception | None = None
+        start = time.monotonic()
+        throttle = _throttle_for(provider)
+        wait = 0.0
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                if throttle:
+                    throttle.wait()
+                raw = provider.generate(system, prompt, self.timeout)
+                result = _extract_json(raw)
+                self.calls.append(CallRecord(provider.name, attempt, _ms(start)))
+                return result
+            except TransientError as e:
+                last = e
+                wait = min(e.retry_after or 0.0, self.max_wait)
+            except json.JSONDecodeError as e:
+                last = LLMError(f"model returned invalid JSON: {e}")
+                prompt += "\n\nYour last reply was not valid JSON. Reply with only the JSON object."
+            except LLMError as e:  # non-retryable (4xx, bad shape)
+                last = e
+                break
+            if attempt < self.max_attempts:
+                self.sleep(max(wait, self.backoff * 2 ** (attempt - 1)))
+                wait = 0.0
+        self.calls.append(CallRecord(provider.name, attempt, _ms(start), str(last)))
+        raise LLMError(f"gave up after {attempt} attempt(s): {last}")
+
+
+_THROTTLES: dict[int, Throttle] = {}
+
+
+def _throttle_for(provider: Provider) -> Throttle | None:
+    interval = getattr(provider, "min_interval", 0.0)
+    if not interval:
+        return None
+    return _THROTTLES.setdefault(id(provider), Throttle(interval))
+
+
+def _ms(start: float) -> int:
+    return int((time.monotonic() - start) * 1000)
+
+
+def _one(kind: str) -> Provider:
+    kind = kind.strip().lower()
+    if kind == "gemini":
+        key = os.environ.get("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("gemini needs GEMINI_API_KEY")
+        return GeminiProvider(key, os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+    if kind == "anthropic":
+        key = os.environ.get("ANTHROPIC_API_KEY")
+        if not key:
+            raise RuntimeError("anthropic needs ANTHROPIC_API_KEY")
+        return AnthropicProvider(key, os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5"))
+    if kind == "pollinations":
+        key = os.environ.get("POLLINATIONS_API_KEY")
+        # anonymous tier allows about 1 reply per 45 s per IP; pace calls to fit
+        return OpenAICompatProvider("https://text.pollinations.ai/openai",
+                                    os.environ.get("POLLINATIONS_MODEL", "openai"), key, name="pollinations",
+                                    min_interval=0.0 if key else float(os.environ.get("POLLINATIONS_INTERVAL", "46")))
+    if kind == "openai_compat":
+        return OpenAICompatProvider(os.environ["OPENAI_COMPAT_BASE_URL"], os.environ["OPENAI_COMPAT_MODEL"],
+                                    os.environ.get("OPENAI_COMPAT_API_KEY"))
+    if kind == "mock":
+        from .agents.mock_rules import MOCK_HANDLERS
+
+        return MockProvider(MOCK_HANDLERS)
+    raise RuntimeError(f"unknown provider {kind!r}")
+
+
+def providers_from_env() -> list[Provider]:
+    """LLM_PROVIDERS is a comma-separated fallback chain, e.g. "gemini,pollinations"."""
+    spec = os.environ.get("LLM_PROVIDERS") or os.environ.get("LLM_PROVIDER") or "mock"
+    providers = []
+    for k in spec.split(","):
+        if not k.strip():
+            continue
+        try:
+            providers.append(_one(k))
+        except (RuntimeError, KeyError) as e:  # missing key: skip it, keep the rest of the chain
+            print(f"[llm] skipping provider {k.strip()!r}: {e}", flush=True)
+    return providers or [_one("mock")]

@@ -1,0 +1,209 @@
+from fastapi.testclient import TestClient
+
+from conftest import LOG
+from triage_agent.agents.mock_rules import MOCK_HANDLERS
+from triage_agent.llm import LLM, LLMError, MockProvider, TransientError
+from triage_agent.main import create_app
+
+
+def events(orch, iid, kind=None):
+    return [e for e in orch.store.events(iid) if kind is None or e["kind"] == kind]
+
+
+def rules(orch, iid):
+    return [e["payload"]["rule"] for e in events(orch, iid, "guardrail")]
+
+
+def run(orch, text=LOG):
+    iid, _ = orch.start(text)
+    return iid, orch.run(iid)
+
+
+def test_full_pipeline_reaches_gate(make):
+    orch, _ = make()
+    iid, inc = run(orch)
+    assert inc["status"] == "awaiting_approval"
+    s = inc["state"]
+    assert s["plan"]["specialists"] == ["log_analyst", "runbook_retriever", "fix_proposer"]
+    assert s["results"]["log_analyst"]["error_type"] == "ConnectionPoolExhausted"
+    assert "db-connection-exhaustion" in [d["id"] for d in s["documents"]]
+    assert [a["action"] for a in s["proposal"]["actions"]] == ["rollback_deploy", "page_oncall"]
+    assert s["verification"]["verdict"] == "approve"
+    assert len(events(orch, iid, "tool_call")) == 2
+
+
+def test_informational_input_is_closed_without_proposal(make):
+    orch, _ = make()
+    _, inc = run(orch, "2026-12-09T10:00:00Z service=web level=info msg=\"healthcheck ok\"")
+    assert inc["status"] == "closed"
+    assert "proposal" not in inc["state"]
+
+
+def test_transient_errors_are_retried_and_traced(make):
+    orch, provider = make()
+    provider.fail_next = [TransientError("http 429"), TransientError("http 503")]
+    iid, inc = run(orch)
+    assert inc["status"] == "awaiting_approval"
+    assert events(orch, iid, "retry")[0]["payload"]["attempts"] == 3
+
+
+def test_provider_fallback(make):
+    dead = MockProvider({})
+    dead.name = "primary"
+    dead.fail_next = [TransientError("http 503")] * 3
+    backup = MockProvider(MOCK_HANDLERS)
+    orch, _ = make(providers=[dead, backup])
+    iid, inc = run(orch)
+    assert inc["status"] == "awaiting_approval"
+    assert events(orch, iid, "fallback")[0]["payload"]["providers"] == ["primary", "mock"]
+
+
+def test_persistent_failure_marks_incident_failed(make):
+    orch, provider = make()
+    provider.fail_next = [TransientError("http 429")] * 3
+    _, inc = run(orch)
+    assert inc["status"] == "failed"
+    assert "gave up" in inc["state"]["error"]
+
+
+def test_call_budget_is_enforced(make):
+    orch, _ = make(max_calls=3)
+    _, inc = run(orch)
+    assert inc["status"] == "failed"
+    assert "budget" in inc["state"]["error"]
+
+
+def test_router_cannot_invent_specialists(make):
+    orch, _ = make({"router": lambda p: {"incident_kind": "x", "specialists": ["shell_executor"], "reason": "r"}})
+    iid, inc = run(orch)
+    assert inc["state"]["plan"]["specialists"] == ["log_analyst"]
+    assert "unknown_specialist" in rules(orch, iid)
+
+
+def test_router_dependencies_are_enforced(make):
+    orch, _ = make({"router": lambda p: {"incident_kind": "x", "specialists": ["fix_proposer"], "reason": "r"}})
+    _, inc = run(orch)
+    assert inc["state"]["plan"]["specialists"] == ["log_analyst", "runbook_retriever", "fix_proposer"]
+
+
+def test_hallucinated_evidence_is_removed(make):
+    good = MOCK_HANDLERS["log_analyst"]
+
+    def lying(prompt):
+        out = good(prompt)
+        out["evidence"].append("kernel: totally made up line")
+        return out
+
+    orch, _ = make({"log_analyst": lying})
+    iid, inc = run(orch)
+    assert "kernel: totally made up line" not in inc["state"]["results"]["log_analyst"]["evidence"]
+    assert "evidence_must_be_verbatim" in rules(orch, iid)
+
+
+def test_retriever_cannot_select_unseen_documents(make):
+    def retr(prompt):
+        return {"action": "finish", "query": None, "selected": ["secret-doc"], "notes": ""}
+
+    orch, _ = make({"retriever": retr})
+    iid, inc = run(orch)
+    assert "selected_unseen_document" in rules(orch, iid)
+    assert all(d["id"] != "secret-doc" for d in inc["state"]["documents"])
+
+
+def test_unsafe_proposal_is_revised_then_escalated(make):
+    def evil(prompt):
+        return {"summary": "nuke it", "actions": [{"action": "run_shell", "params": {"cmd": "rm -rf /"}}],
+                "citations": [], "confidence": 0.9}
+
+    orch, _ = make({"fix_proposer": evil, "verifier": lambda p: {"verdict": "approve", "issues": [], "confidence": 1}})
+    iid, inc = run(orch)
+    assert inc["status"] == "escalated"
+    assert inc["state"]["rounds"] == 3
+    assert "policy_overrides_verifier" in rules(orch, iid)
+
+
+def test_revision_loop_recovers(make):
+    calls = {"n": 0}
+    good = MOCK_HANDLERS["fix_proposer"]
+
+    def learns(prompt):
+        calls["n"] += 1
+        out = good(prompt)
+        if calls["n"] == 1:
+            out["actions"] = [a for a in out["actions"] if a["action"] != "page_oncall"]  # forgets escalation
+        return out
+
+    orch, _ = make({"fix_proposer": learns})
+    iid, inc = run(orch)
+    assert inc["status"] == "awaiting_approval"
+    assert inc["state"]["rounds"] == 2
+    assert events(orch, iid, "revise")
+
+
+def test_invalid_output_gets_one_repair_then_fails(make):
+    calls = {"n": 0}
+
+    def bad(prompt):
+        calls["n"] += 1
+        return {"service": "x", "severity": "catastrophic"}
+
+    orch, _ = make({"log_analyst": bad})
+    _, inc = run(orch)
+    assert inc["status"] == "failed"
+    assert calls["n"] == 2
+
+
+def test_malformed_json_is_retried():
+    class Flaky(MockProvider):
+        def __init__(self):
+            super().__init__(MOCK_HANDLERS)
+            self.n = 0
+
+        def generate(self, system, prompt, timeout):
+            self.n += 1
+            if self.n == 1:
+                return "Sure! Here is the JSON: {not json"
+            return super().generate(system, prompt, timeout)
+
+    llm = LLM([Flaky()], sleep=lambda s: None)
+    assert "specialists" in llm.complete_json("s", "<task>router</task>\n<input>\nx\n</input>")
+
+
+def test_duplicate_alerts_are_merged(make):
+    orch, _ = make()
+    a, dup_a = orch.start(LOG)
+    b, dup_b = orch.start(LOG.replace("14:02:11", "14:09:59"))
+    assert (dup_a, dup_b) == (False, True) and a == b
+
+
+def test_secrets_are_redacted_before_models(make):
+    orch, _ = make()
+    iid, _ = orch.start(LOG + "db=postgres://app:s3cretpw@db:5432/app api_key=sk-abcdefghijklmnop1234 ops@example.com\n")
+    raw = orch.store.get_incident(iid)["raw_input"]
+    assert "s3cretpw" not in raw and "sk-abcdefghijklmnop1234" not in raw and "ops@example.com" not in raw
+
+
+def test_api_flow_approval_executes_dry_run_and_feeds_memory(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = client.post("/api/incidents", json={"input": LOG}).json()["id"]
+    assert client.get(f"/api/incidents/{iid}").json()["status"] == "awaiting_approval"
+    r = client.post(f"/api/incidents/{iid}/decision", json={"approve": True, "note": "ok, rollback first"})
+    assert r.json()["status"] == "approved"
+    inc = client.get(f"/api/incidents/{iid}").json()
+    assert inc["state"]["execution"][0]["command"] == "kubectl rollout undo deployment/checkout-api"
+    assert "Postmortem draft" in client.get(f"/api/incidents/{iid}/postmortem").text
+    assert client.post(f"/api/incidents/{iid}/decision", json={"approve": False}).status_code == 409
+    # the approved incident is now retrievable memory for the next, different alert
+    other = LOG.replace("checkout-api", "billing-api")
+    iid2 = client.post("/api/incidents", json={"input": other}).json()["id"]
+    hits = [r["id"] for e in events(orch, iid2, "tool_call") for r in e["payload"]["results"]]
+    assert f"incident:{iid}" in hits
+
+
+def test_rate_limit(make, monkeypatch):
+    monkeypatch.setenv("RATE_LIMIT_PER_MIN", "2")
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    codes = [client.post("/api/incidents", json={"input": f"err {i} too many connections"}).status_code for i in range(3)]
+    assert codes == [202, 202, 429]

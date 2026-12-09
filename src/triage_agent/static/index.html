@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incident Triage Agents</title>
+<style>
+  :root { --bg:#0e1014; --panel:#161920; --panel2:#1c2029; --line:#2a2f3a; --text:#e7e9ee; --muted:#98a1b0;
+          --accent:#7aa7ff; --warn:#f0b35a; --bad:#f07171; --good:#5fd08f; --mono: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 24px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; }
+  header .sub { color:var(--muted); font-size:13px; }
+  header .spacer { flex:1; }
+  a { color:var(--accent); }
+  .badge { font-size:12px; padding:2px 9px; border-radius:99px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+  .badge.mock { color:var(--warn); border-color:var(--warn); }
+  .badge.low { color:var(--good); border-color:var(--good); } .badge.medium { color:var(--warn); border-color:var(--warn); }
+  .badge.high { color:var(--bad); border-color:var(--bad); }
+  main { display:grid; grid-template-columns: 360px 1fr; gap:16px; padding:16px 24px 40px; }
+  section.panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; min-width:0; }
+  h2 { font-size:12px; margin:0 0 10px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; font-weight:600; }
+  textarea { width:100%; min-height:200px; background:#0a0c10; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:10px; font:12px/1.45 var(--mono); resize:vertical; }
+  input[type=text] { width:100%; background:#0a0c10; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:inherit; }
+  button { background:var(--accent); color:#0a0c10; border:0; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; font:inherit; font-weight:600; }
+  button:disabled { opacity:.5; cursor:default; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); font-weight:500; }
+  button.bad { background:var(--bad); } button.good { background:var(--good); }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; align-items:center; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 4px; }
+  .chip { font-size:12px; padding:4px 9px; border-radius:6px; background:var(--panel2); border:1px solid var(--line); cursor:pointer; color:var(--muted); }
+  .chip:hover { color:var(--text); border-color:var(--accent); }
+  ul.list { list-style:none; padding:0; margin:0; } ul.list li { cursor:pointer; padding:6px 0; color:var(--muted); border-bottom:1px solid var(--line); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  ul.list li:hover { color:var(--text); }
+  /* pipeline */
+  .pipe { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:14px; }
+  .stage { padding:6px 10px; border-radius:6px; border:1px solid var(--line); color:var(--muted); font-size:12px; background:var(--panel2); }
+  .stage.active { border-color:var(--accent); color:var(--text); box-shadow:0 0 0 1px var(--accent) inset; animation:pulse 1.2s infinite; }
+  .stage.done { border-color:var(--good); color:var(--text); }
+  .stage.err { border-color:var(--bad); color:var(--bad); }
+  .stage.skip { opacity:.35; }
+  .arrow { color:var(--line); }
+  @keyframes pulse { 50% { box-shadow:0 0 0 3px rgba(122,167,255,.25) inset; } }
+  .statusline { display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap; }
+  .status { font-weight:700; font-size:15px; }
+  .status.awaiting_approval { color:var(--warn); } .status.approved, .status.closed { color:var(--good); }
+  .status.failed, .status.escalated, .status.rejected { color:var(--bad); } .status.running { color:var(--accent); }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
+  .card { background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:12px 14px; min-width:0; }
+  .card h3 { margin:0 0 8px; font-size:13px; }
+  .kv { display:grid; grid-template-columns: 110px 1fr; gap:4px 10px; font-size:13px; }
+  .kv div:nth-child(odd) { color:var(--muted); }
+  pre, code { font:12px/1.45 var(--mono); }
+  pre { margin:6px 0 0; white-space:pre-wrap; word-break:break-word; color:var(--muted); background:#0a0c10; border-radius:6px; padding:8px; }
+  .act { border-top:1px solid var(--line); padding:8px 0; } .act:first-child { border-top:0; }
+  .act .name { font-family:var(--mono); font-weight:600; }
+  .muted { color:var(--muted); } .small { font-size:12px; }
+  .viol { color:var(--bad); font-size:12px; } .viol.nb { color:var(--warn); }
+  .ev { border-left:2px solid var(--line); padding:4px 0 6px 12px; margin-left:4px; }
+  .ev .head { display:flex; gap:8px; align-items:baseline; cursor:pointer; }
+  .ev .agent { font-weight:600; font-size:13px; } .ev .kind { font-size:12px; color:var(--muted); } .ev .t { font-size:11px; color:var(--muted); margin-left:auto; font-family:var(--mono); }
+  .ev pre { display:none; } .ev.open pre { display:block; }
+  .ev.guardrail, .ev.revise, .ev.retry, .ev.fallback { border-color:var(--warn); }
+  .ev.failed, .ev.invalid_output, .ev.escalated { border-color:var(--bad); }
+  .ev.output, .ev.tool_call { border-color:var(--accent); } .ev.decision, .ev.gate, .ev.dry_run, .ev.stored { border-color:var(--good); }
+  details summary { cursor:pointer; color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.06em; margin:14px 0 8px; }
+  .empty { color:var(--muted); padding:40px 0; text-align:center; }
+  .metrics { display:grid; grid-template-columns: repeat(2, 1fr); gap:6px; font-size:12px; }
+  .metrics div b { display:block; font-size:16px; color:var(--text); }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Incident Triage Agents</h1>
+  <span class="sub">Five agents, policy-checked plans, human approval before anything runs</span>
+  <span class="spacer"></span>
+  <span id="provider" class="badge">…</span>
+  <a class="small" href="/docs" target="_blank">API</a>
+  <a class="small" href="https://github.com/UpwanSingh/incident-triage-agents" target="_blank">Code</a>
+</header>
+<main>
+  <div>
+    <section class="panel">
+      <h2>New incident</h2>
+      <textarea id="input" placeholder="Paste an alert, error log or stack trace"></textarea>
+      <div class="small muted" style="margin-top:6px">Try a scenario:</div>
+      <div class="chips" id="samples"></div>
+      <div class="row"><button id="run">Triage incident</button><span id="runmsg" class="small muted"></span></div>
+    </section>
+    <section class="panel" style="margin-top:16px">
+      <h2>Recent incidents</h2>
+      <ul class="list" id="recent"></ul>
+    </section>
+    <section class="panel" style="margin-top:16px">
+      <h2>Live metrics <span class="muted" style="text-transform:none;letter-spacing:0">(from this deployment's trace store)</span></h2>
+      <div class="metrics" id="metrics"></div>
+    </section>
+  </div>
+  <section class="panel">
+    <div class="pipe" id="pipe"></div>
+    <div id="detail"><div class="empty">Pick a scenario or paste a log, then press <b>Triage incident</b>.<br>Each agent's work appears here as it happens.</div></div>
+  </section>
+</main>
+<script>
+const STAGES = [
+  ['router','Router'], ['log_analyst','Log analyst'], ['runbook_retriever','Runbook retriever'],
+  ['fix_proposer','Fix proposer'], ['policy','Policy engine'], ['verifier','Verifier'], ['human','Human gate'], ['executor','Dry-run executor']
+];
+let current = null, timer = null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const api = (p, o) => fetch(p, o).then(async r => { if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status); return r.json(); });
+
+api('/api/health').then(h => {
+  const mock = h.provider === 'mock';
+  $('provider').textContent = mock ? 'offline mock: rule-based, no model' : 'model: ' + h.provider;
+  if (mock) $('provider').classList.add('mock');
+});
+api('/api/samples').then(list => {
+  $('samples').innerHTML = list.map((s,i) => `<span class="chip" data-i="${i}" title="${esc(s.title)}">${esc(s.title)}</span>`).join('');
+  document.querySelectorAll('.chip').forEach(c => c.onclick = () => $('input').value = list[c.dataset.i].input);
+});
+$('run').onclick = async () => {
+  const input = $('input').value.trim(); if (!input) return;
+  $('run').disabled = true; $('runmsg').textContent = '';
+  try {
+    const r = await api('/api/incidents', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({input})});
+    if (r.deduplicated) $('runmsg').textContent = 'Same alert seen recently: attached to the open incident.';
+    open(r.id); loadRecent();
+  } catch (e) { $('runmsg').textContent = 'Error: ' + e.message; }
+  $('run').disabled = false;
+};
+
+function open(id) { current = id; clearInterval(timer); poll(); timer = setInterval(poll, 1200); }
+
+function stageState(inc) {
+  const ev = inc.events, st = {}, chosen = (inc.state.plan || {}).specialists || ev.find(e => e.kind==='plan')?.payload.specialists;
+  for (const e of ev) {
+    if (!STAGES.some(s => s[0]===e.agent)) continue;
+    if (e.kind === 'start' || e.kind === 'tool_call') st[e.agent] = st[e.agent] === 'done' && e.kind==='tool_call' ? 'done' : 'active';
+    if (['output','selected','checked','decision','dry_run'].includes(e.kind)) st[e.agent] = 'done';
+    if (e.kind === 'invalid_output') st[e.agent] = 'err';
+  }
+  if (ev.some(e => e.kind === 'gate')) st.human = inc.status === 'awaiting_approval' ? 'active' : 'done';
+  if (inc.status === 'rejected') st.human = 'err';
+  if (chosen) {
+    if (!chosen.includes('runbook_retriever')) st.runbook_retriever = 'skip';
+    if (!chosen.includes('fix_proposer')) ['fix_proposer','policy','verifier','human','executor'].forEach(k => st[k]='skip');
+  }
+  if (inc.status === 'failed') { const last = [...ev].reverse().find(e => STAGES.some(s=>s[0]===e.agent)); if (last && st[last.agent]==='active') st[last.agent]='err'; }
+  if (inc.status === 'escalated') { st.human = 'err'; }
+  return st;
+}
+
+function renderPipe(inc) {
+  const st = inc ? stageState(inc) : {};
+  $('pipe').innerHTML = STAGES.map(([k,label], i) =>
+    `${i ? '<span class="arrow">→</span>' : ''}<span class="stage ${st[k]||''}">${label}${k==='verifier' && inc?.state.rounds > 1 ? ` ×${inc.state.rounds}` : ''}</span>`).join('');
+}
+renderPipe(null);
+
+const STATUS_TEXT = {
+  running: 'Agents working…', awaiting_approval: 'Waiting for your approval', approved: 'Approved, dry run complete',
+  rejected: 'Rejected by human', escalated: 'Escalated: agents could not produce a safe plan', failed: 'Failed', closed: 'Closed: no action needed'
+};
+
+function renderDetail(inc) {
+  const s = inc.state, a = s.results?.log_analyst, p = s.proposal, v = s.verification;
+  const ev = inc.events, t0 = ev[0]?.ts || 0;
+  const dur = ev.length ? (ev[ev.length-1].ts - t0).toFixed(1) : 0;
+  const calls = ev.filter(e => e.kind === 'output').length;
+  let h = `<div class="statusline"><span class="status ${inc.status}">${STATUS_TEXT[inc.status] || inc.status}</span>
+    <span class="badge">${esc(inc.id)}</span><span class="badge">${calls} agent calls · ${dur}s</span>
+    ${inc.provider === 'mock' ? '<span class="badge mock">mock run</span>' : `<span class="badge">${esc(inc.provider)}</span>`}</div>`;
+  if (s.error) h += `<div class="card" style="border-color:var(--bad);margin-bottom:12px"><b>Error:</b> ${esc(s.error)}</div>`;
+  const red = ev.find(e => e.kind==='received')?.payload.redactions || {};
+  if (Object.keys(red).length) h += `<div class="small muted" style="margin-bottom:10px">Redacted before any model saw it: ${Object.entries(red).map(([k,n])=>`${n}× ${esc(k)}`).join(', ')}</div>`;
+  h += '<div class="grid">';
+  if (a) h += `<div class="card"><h3>Diagnosis <span class="muted small">log analyst</span></h3><div class="kv">
+      <div>Kind</div><div>${esc(s.plan?.incident_kind)}</div><div>Service</div><div>${esc(a.service)}</div>
+      <div>Error</div><div>${esc(a.error_type)}</div><div>Severity</div><div><span class="badge ${a.severity==='sev1'||a.severity==='sev2'?'high':'medium'}">${esc(a.severity)}</span></div>
+      <div>Cause</div><div>${esc(a.probable_cause)}</div></div>
+      ${a.evidence?.length ? `<pre>${a.evidence.map(esc).join('\n')}</pre>` : ''}</div>`;
+  if (s.documents) {
+    const tools = ev.filter(e => e.kind==='tool_call');
+    h += `<div class="card"><h3>Knowledge used <span class="muted small">retriever · ${tools.length} tool calls</span></h3>
+      ${tools.map(t => `<div class="small muted"><code>${esc(t.payload.tool)}("${esc(t.payload.query)}")</code> → ${t.payload.results.length} hits</div>`).join('')}
+      <div style="margin-top:8px">${s.documents.map(d => `<div class="small">• ${esc(d.title)} <span class="muted">[${esc(d.id)}]</span></div>`).join('')}</div></div>`;
+  }
+  h += '</div>';
+  if (p) {
+    h += `<div class="card" style="margin-top:12px"><h3>Remediation plan <span class="muted small">fix proposer · confidence ${Math.round((p.confidence||0)*100)}%</span></h3>
+      <div style="margin-bottom:6px">${esc(p.summary)}</div>
+      ${p.actions.map((x,i) => `<div class="act"><span class="name">${i+1}. ${esc(x.action)}</span> <code class="muted">${esc(JSON.stringify(x.params))}</code>
+        <div class="small muted">${esc(x.rationale)}${x.rollback ? ` · rollback: ${esc(x.rollback)}` : ''}</div></div>`).join('')}
+      <div class="small muted" style="margin-top:6px">Cites: ${(p.citations||[]).map(esc).join(', ') || 'nothing'}</div></div>`;
+  }
+  if (v) {
+    const viol = s.violations || [];
+    h += `<div class="card" style="margin-top:12px"><h3>Verification <span class="muted small">policy engine + verifier · round ${s.rounds} of 3</span></h3>
+      <div>Verdict: <b style="color:${v.verdict==='approve'?'var(--good)':'var(--bad)'}">${esc(v.verdict)}</b> <span class="muted small">(confidence ${Math.round((v.confidence||0)*100)}%)</span></div>
+      ${viol.length ? viol.map(x => `<div class="viol ${x.blocking?'':'nb'}">${x.blocking?'✗':'!'} ${esc(x.rule)}: ${esc(x.detail)}</div>`).join('') : '<div class="small" style="color:var(--good)">✓ all policy checks passed</div>'}
+      ${(v.issues||[]).map(i => `<div class="small muted">• ${esc(i)}</div>`).join('')}</div>`;
+  }
+  if (inc.status === 'awaiting_approval') {
+    h += `<div class="card" style="margin-top:12px;border-color:var(--warn)"><h3>Your decision</h3>
+      <div class="small muted" style="margin-bottom:8px">Nothing has been executed. Approving runs the plan as a dry run and saves it to memory; rejecting saves your note so future proposals learn from it.</div>
+      <input type="text" id="note" placeholder="Note for the record (optional)">
+      <div class="row"><button class="good" id="approve">Approve plan</button><button class="bad" id="reject">Reject</button></div></div>`;
+  }
+  if (s.execution) {
+    h += `<div class="card" style="margin-top:12px;border-color:var(--good)"><h3>Dry-run execution <span class="muted small">commands rendered from catalog templates, not model text</span></h3>
+      <pre>${s.execution.map(x => `$ ${esc(x.command)}    # ${esc(x.risk)} risk, ${esc(x.status)}`).join('\n')}</pre>
+      <div class="row"><a href="/api/incidents/${inc.id}/postmortem" target="_blank">Open postmortem draft</a></div></div>`;
+  }
+  h += `<details ${inc.status==='running'?'open':''}><summary>Full trace · ${ev.length} events</summary>` +
+    ev.map(e => `<div class="ev ${e.kind}"><div class="head" onclick="this.parentElement.classList.toggle('open')"><span class="agent">${esc(e.agent)}</span><span class="kind">${esc(e.kind)}</span><span class="t">+${(e.ts-t0).toFixed(2)}s</span></div>
+      <pre>${esc(JSON.stringify(e.payload, null, 2))}</pre></div>`).join('') + '</details>';
+  const note = $('note')?.value;
+  $('detail').innerHTML = h;
+  if ($('note') && note) $('note').value = note;
+  if ($('approve')) { $('approve').onclick = () => decide(true); $('reject').onclick = () => decide(false); }
+}
+
+async function decide(approve) {
+  const note = $('note')?.value || '';
+  try { await api(`/api/incidents/${current}/decision`, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({approve, note})}); }
+  catch (e) { alert(e.message); }
+  poll(); loadRecent(); loadMetrics();
+}
+
+async function poll() {
+  const inc = await api(`/api/incidents/${current}`);
+  renderPipe(inc);
+  if (inc.status !== 'awaiting_approval' || !$('note')) renderDetail(inc);
+  if (inc.status !== 'running') { clearInterval(timer); loadRecent(); loadMetrics(); }
+}
+async function loadRecent() {
+  const items = await api('/api/incidents');
+  $('recent').innerHTML = items.length ? items.map(i => `<li data-id="${i.id}"><span class="status ${i.status}" style="font-size:12px">${esc(i.status)}</span> · ${esc(i.preview)}</li>`).join('') : '<li class="muted">None yet</li>';
+  document.querySelectorAll('#recent li[data-id]').forEach(li => li.onclick = () => open(li.dataset.id));
+}
+async function loadMetrics() {
+  const m = await api('/api/metrics'), k = m.events_by_kind || {}, s = m.incidents_by_status || {};
+  const total = Object.values(s).reduce((a,b)=>a+b,0);
+  $('metrics').innerHTML = [
+    ['Incidents', total], ['Awaiting / approved', `${s.awaiting_approval||0} / ${s.approved||0}`],
+    ['Guardrail hits', k.guardrail||0], ['Retries / fallbacks', `${k.retry||0} / ${k.fallback||0}`],
+    ['Plan revisions', k.revise||0], ['Escalated', s.escalated||0],
+    ['Avg agent call', `${m.agent_call_latency_ms.avg} ms`], ['Pipeline p50', `${m.pipeline_seconds.p50} s`],
+  ].map(([l,v]) => `<div><b>${esc(v)}</b>${esc(l)}</div>`).join('');
+}
+loadRecent(); loadMetrics();
+</script>
+</body>
+</html>
