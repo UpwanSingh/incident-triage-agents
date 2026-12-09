@@ -1,0 +1,6 @@
+.venv
+demo
+tests
+.env
+*.db
+eval_results.json

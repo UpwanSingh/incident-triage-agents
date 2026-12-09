@@ -207,3 +207,25 @@ def test_rate_limit(make, monkeypatch):
     client = TestClient(create_app(orch))
     codes = [client.post("/api/incidents", json={"input": f"err {i} too many connections"}).status_code for i in range(3)]
     assert codes == [202, 202, 429]
+
+
+def test_stream_endpoint_and_cross_instance_decision(make, monkeypatch):
+    import json as _json
+
+    monkeypatch.setenv("SNAPSHOT_SECRET", "test-secret")
+    orch_a, _ = make()
+    lines = [_json.loads(l) for l in TestClient(create_app(orch_a)).post("/api/incidents/stream", json={"input": LOG}).text.splitlines()]
+    assert lines[0]["type"] == "started" and lines[-1]["type"] == "final"
+    kinds = [l["kind"] for l in lines if l["type"] == "event"]
+    assert "tool_call" in kinds and kinds[-1] == "gate"
+    final = lines[-1]
+    iid = final["incident"]["id"]
+    # a different instance (empty store) receives the decision with the signed snapshot
+    orch_b, _ = make()
+    client_b = TestClient(create_app(orch_b))
+    r = client_b.post(f"/api/incidents/{iid}/decision", json={"approve": True, "snapshot": final["snapshot"], "token": final["token"]})
+    assert r.status_code == 200 and r.json()["status"] == "approved"
+    tampered = final["snapshot"].replace("rollback_deploy", "run_shell")
+    orch_c, _ = make()
+    r = TestClient(create_app(orch_c)).post(f"/api/incidents/{iid}/decision", json={"approve": True, "snapshot": tampered, "token": final["token"]})
+    assert r.status_code == 403

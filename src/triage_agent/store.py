@@ -36,6 +36,7 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._lock = threading.Lock()
+        self._listeners: list = []  # callables(event_dict), used to stream traces live
         with self._lock:
             self._db.executescript(SCHEMA)
 
@@ -113,13 +114,39 @@ class Store:
         return [dict(r) for r in rows]
 
     def add_event(self, iid: str, agent: str, kind: str, payload: dict[str, Any]) -> None:
+        ts = time.time()
         with self._lock, self._db:
             seq = self._db.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE incident_id=?", (iid,)
             ).fetchone()[0]
             self._db.execute(
                 "INSERT INTO events VALUES (?,?,?,?,?,?)",
-                (iid, seq, time.time(), agent, kind, json.dumps(payload)),
+                (iid, seq, ts, agent, kind, json.dumps(payload)),
+            )
+        event = {"incident_id": iid, "seq": seq, "ts": ts, "agent": agent, "kind": kind, "payload": payload}
+        for listener in list(self._listeners):
+            listener(event)
+
+    def subscribe(self, listener) -> None:
+        self._listeners.append(listener)
+
+    def unsubscribe(self, listener) -> None:
+        if listener in self._listeners:
+            self._listeners.remove(listener)
+
+    def restore_incident(self, inc: dict[str, Any], events: list[dict[str, Any]]) -> None:
+        """Re-create an incident from a signed snapshot (serverless: another instance ran it)."""
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO incidents (id, created_at, status, provider, raw_input, fingerprint, state) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (inc["id"], inc["created_at"], inc["status"], inc["provider"], inc["raw_input"],
+                 inc.get("fingerprint", ""), json.dumps(inc["state"])),
+            )
+            self._db.execute("DELETE FROM events WHERE incident_id=?", (inc["id"],))
+            self._db.executemany(
+                "INSERT INTO events VALUES (?,?,?,?,?,?)",
+                [(inc["id"], e["seq"], e["ts"], e["agent"], e["kind"], json.dumps(e["payload"])) for e in events],
             )
 
     def events(self, iid: str) -> list[dict[str, Any]]:

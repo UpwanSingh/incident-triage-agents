@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
+import queue
+import secrets
 import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import load_dotenv
@@ -27,6 +32,22 @@ class IncidentIn(BaseModel):
 class Decision(BaseModel):
     approve: bool
     note: str = Field(default="", max_length=1000)
+    # Serverless hosts may route the decision to a different instance than the one that ran
+    # the incident. The client then sends back the signed snapshot it received.
+    snapshot: str | None = Field(default=None, max_length=400_000)
+    token: str | None = None
+
+
+def _snapshot_key() -> bytes:
+    seed = os.environ.get("SNAPSHOT_SECRET") or os.environ.get("GEMINI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    if not seed:
+        seed = secrets.token_hex(32)  # per-process; snapshots then only verify on this instance
+        os.environ["SNAPSHOT_SECRET"] = seed
+    return hashlib.sha256(b"incident-snapshot:" + seed.encode()).digest()
+
+
+def sign(text: str) -> str:
+    return hmac.new(_snapshot_key(), text.encode(), hashlib.sha256).hexdigest()
 
 
 class RateLimiter:
@@ -54,7 +75,7 @@ SAMPLES = Path(__file__).parent / "samples" / "scenarios.json"
 
 def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     load_dotenv()
-    orch = orchestrator or Orchestrator(LLM(providers_from_env()), Store(os.environ.get("DB_PATH", "triage.db")))
+    orch = orchestrator or Orchestrator(LLM(providers_from_env()), Store(os.environ.get("DB_PATH") or ("/tmp/triage.db" if os.environ.get("VERCEL") else "triage.db")))
     limiter = RateLimiter(int(os.environ.get("RATE_LIMIT_PER_MIN", "6")), 60)
     decisions_lock = threading.Lock()
     app = FastAPI(title="Incident Triage Agents", version="1.0")
@@ -77,6 +98,55 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             bg.add_task(orch.run, iid)
         return {"id": iid, "deduplicated": dup}
 
+    @app.post("/api/incidents/stream")
+    def create_stream(body: IncidentIn, request: Request):
+        """Run the pipeline inside this request and stream every trace event as NDJSON.
+        Works on serverless hosts, which stop background work once a response is sent."""
+        client = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0]
+        if not limiter.allow(client):
+            raise HTTPException(429, "rate limit: try again in a minute")
+        iid, dup = orch.start(body.input)
+        q: queue.Queue = queue.Queue()
+
+        def listener(ev):
+            if ev["incident_id"] == iid:
+                q.put(ev)
+
+        def worker():
+            try:
+                if not dup:
+                    orch.run(iid)
+            finally:
+                q.put(None)
+
+        def gen():
+            yield json.dumps({"type": "started", "id": iid, "deduplicated": dup}) + "\n"
+            for ev in orch.store.events(iid):
+                yield json.dumps({"type": "event", **ev}) + "\n"
+            orch.store.subscribe(listener)
+            threading.Thread(target=worker, daemon=True).start()
+            try:
+                while True:
+                    try:
+                        ev = q.get(timeout=10)
+                    except queue.Empty:
+                        yield json.dumps({"type": "heartbeat"}) + "\n"  # keeps proxies from closing the stream
+                        continue
+                    if ev is None:
+                        break
+                    yield json.dumps({"type": "event", **ev}) + "\n"
+            finally:
+                orch.store.unsubscribe(listener)
+            yield json.dumps({"type": "final", **_signed(iid)}) + "\n"
+
+        return StreamingResponse(gen(), media_type="application/x-ndjson",
+                                 headers={"cache-control": "no-store", "x-accel-buffering": "no"})
+
+    def _signed(iid: str) -> dict:
+        inc = orch.store.get_incident(iid)
+        snap = json.dumps({**inc, "events": orch.store.events(iid)})
+        return {"incident": json.loads(snap), "snapshot": snap, "token": sign(snap)}
+
     @app.get("/api/incidents")
     def list_incidents():
         return orch.store.list_incidents()
@@ -87,6 +157,12 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         if inc is None:
             raise HTTPException(404)
         return {**inc, "events": orch.store.events(iid)}
+
+    @app.get("/api/incidents/{iid}/signed")
+    def get_signed(iid: str):
+        if orch.store.get_incident(iid) is None:
+            raise HTTPException(404)
+        return _signed(iid)
 
     @app.get("/api/incidents/{iid}/postmortem", response_class=PlainTextResponse)
     def get_postmortem(iid: str):
@@ -99,8 +175,16 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     def decide(iid: str, d: Decision):
         with decisions_lock:  # one decision per incident, even under concurrent clicks
             inc = orch.store.get_incident(iid)
+            if inc is None and d.snapshot and d.token:
+                if not hmac.compare_digest(sign(d.snapshot), d.token):
+                    raise HTTPException(403, "snapshot signature invalid")
+                snap = json.loads(d.snapshot)
+                if snap.get("id") != iid:
+                    raise HTTPException(400, "snapshot is for another incident")
+                orch.store.restore_incident(snap, snap.pop("events", []))
+                inc = orch.store.get_incident(iid)
             if inc is None:
-                raise HTTPException(404)
+                raise HTTPException(404, "incident not found on this instance")
             if inc["status"] != "awaiting_approval":
                 raise HTTPException(409, f"incident is {inc['status']}, not awaiting approval")
             state = inc["state"]
@@ -114,7 +198,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             orch.store.add_event(iid, "memory", "stored",
                                  {"note": f"{status} plan saved; future runs can retrieve it as incident:{iid}"})
             orch.store.update_incident(iid, status=status, state=state)
-        return {"id": iid, "status": status}
+        return {"id": iid, "status": status, **_signed(iid)}
 
     @app.get("/api/metrics")
     def metrics():

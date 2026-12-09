@@ -122,18 +122,45 @@ api('/api/samples').then(list => {
   $('samples').innerHTML = list.map((s,i) => `<span class="chip" data-i="${i}" title="${esc(s.title)}">${esc(s.title)}</span>`).join('');
   document.querySelectorAll('.chip').forEach(c => c.onclick = () => $('input').value = list[c.dataset.i].input);
 });
+// Incidents run inside one streaming request: every trace event arrives as a line of NDJSON.
+// This works the same locally and on serverless hosts.
+let live = null, signed = {};
 $('run').onclick = async () => {
   const input = $('input').value.trim(); if (!input) return;
   $('run').disabled = true; $('runmsg').textContent = '';
+  clearInterval(timer);
   try {
-    const r = await api('/api/incidents', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({input})});
-    if (r.deduplicated) $('runmsg').textContent = 'Same alert seen recently: attached to the open incident.';
-    open(r.id); loadRecent();
+    const r = await fetch('/api/incidents/stream', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({input})});
+    if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status);
+    const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+    while (true) {
+      const {value, done} = await reader.read(); if (done) break;
+      buf += dec.decode(value, {stream:true});
+      let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i+1); if (line.trim()) onMsg(JSON.parse(line)); }
+    }
   } catch (e) { $('runmsg').textContent = 'Error: ' + e.message; }
-  $('run').disabled = false;
+  $('run').disabled = false; loadRecent(); loadMetrics();
 };
+function onMsg(m) {
+  if (m.type === 'started') {
+    current = m.id; live = {id: m.id, status: 'running', provider: '', state: {results:{}}, events: []};
+    if (m.deduplicated) $('runmsg').textContent = 'Same alert seen recently: attached to the open incident.';
+  } else if (m.type === 'event') {
+    live.events.push(m);
+    if (m.kind === 'plan') live.state.plan = {...m.payload};
+    if (m.kind === 'output' && m.agent === 'log_analyst') live.state.results.log_analyst = m.payload.output;
+    if (m.kind === 'selected') live.state.documents = m.payload.ids.map(id => ({id, title: id}));
+    if (m.kind === 'output' && m.agent === 'fix_proposer') live.state.proposal = m.payload.output;
+    if (m.kind === 'checked') { live.state.violations = m.payload.violations; live.state.rounds = m.payload.round; }
+    if (m.kind === 'output' && m.agent === 'verifier') live.state.verification = m.payload.output;
+    renderPipe(live); renderDetail(live);
+  } else if (m.type === 'final') {
+    signed[m.incident.id] = {snapshot: m.snapshot, token: m.token};
+    live = m.incident; renderPipe(live); renderDetail(live);
+  }
+}
 
-function open(id) { current = id; clearInterval(timer); poll(); timer = setInterval(poll, 1200); }
+function open(id) { current = id; clearInterval(timer); poll(); timer = setInterval(poll, 1500); }
 
 function stageState(inc) {
   const ev = inc.events, st = {}, chosen = (inc.state.plan || {}).specialists || ev.find(e => e.kind==='plan')?.payload.specialists;
@@ -213,7 +240,7 @@ function renderDetail(inc) {
   if (s.execution) {
     h += `<div class="card" style="margin-top:12px;border-color:var(--good)"><h3>Dry-run execution <span class="muted small">commands rendered from catalog templates, not model text</span></h3>
       <pre>${s.execution.map(x => `$ ${esc(x.command)}    # ${esc(x.risk)} risk, ${esc(x.status)}`).join('\n')}</pre>
-      <div class="row"><a href="/api/incidents/${inc.id}/postmortem" target="_blank">Open postmortem draft</a></div></div>`;
+      <div class="row"><a href="#" onclick="showPM(event)">Open postmortem draft</a></div></div>`;
   }
   h += `<details ${inc.status==='running'?'open':''}><summary>Full trace · ${ev.length} events</summary>` +
     ev.map(e => `<div class="ev ${e.kind}"><div class="head" onclick="this.parentElement.classList.toggle('open')"><span class="agent">${esc(e.agent)}</span><span class="kind">${esc(e.kind)}</span><span class="t">+${(e.ts-t0).toFixed(2)}s</span></div>
@@ -226,16 +253,27 @@ function renderDetail(inc) {
 
 async function decide(approve) {
   const note = $('note')?.value || '';
-  try { await api(`/api/incidents/${current}/decision`, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({approve, note})}); }
-  catch (e) { alert(e.message); }
-  poll(); loadRecent(); loadMetrics();
+  try {
+    const r = await api(`/api/incidents/${current}/decision`, {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({approve, note, ...(signed[current] || {})})});
+    signed[current] = {snapshot: r.snapshot, token: r.token};
+    live = r.incident; renderPipe(live); renderDetail(live);
+  } catch (e) { alert(e.message); }
+  loadRecent(); loadMetrics();
 }
 
 async function poll() {
-  const inc = await api(`/api/incidents/${current}`);
+  let inc;
+  try { inc = await api(`/api/incidents/${current}/signed`); } catch (e) { clearInterval(timer); $('runmsg').textContent = 'That incident lives on another server instance.'; return; }
+  signed[current] = {snapshot: inc.snapshot, token: inc.token}; inc = inc.incident; live = inc;
   renderPipe(inc);
   if (inc.status !== 'awaiting_approval' || !$('note')) renderDetail(inc);
   if (inc.status !== 'running') { clearInterval(timer); loadRecent(); loadMetrics(); }
+}
+function showPM(e) {
+  e.preventDefault();
+  const pm = live?.state?.postmortem; if (!pm) return;
+  const w = window.open('', '_blank'); w.document.write('<pre style="white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;padding:24px">' + esc(pm) + '</pre>');
 }
 async function loadRecent() {
   const items = await api('/api/incidents');
