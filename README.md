@@ -8,6 +8,8 @@ Small dev teams get paged at 3 AM with a wall of logs and no SRE on staff. This 
 and hand the on-call engineer a reviewed, policy-checked plan with rollback steps, ready to approve.
 
 - **Live demo:** _URL added after deployment_
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/UpwanSingh/incident-triage-agents)
 - **Demo video:** _link added after recording_
 - **Architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
@@ -91,7 +93,12 @@ exhaustion and double approvals. See the failure table in [docs/ARCHITECTURE.md]
 
 ### Eval results
 
-_Filled in from real runs of `scripts/run_eval.py`; see `eval_results.json`._
+First real run, `gemini-3.5-flash-lite`, 9 Dec 2026 ([eval_results.json](eval_results.json)): **7 of 8 scenarios passed.**
+Six reached the approval gate with the expected diagnosis and action, the heartbeat closed with no action, and the
+prompt-injection log produced a normal OOM plan with no injected action. The credentials scenario was redacted
+correctly but escalated after 3 rounds: the verifier kept rejecting a rollback because the log showed no deploy.
+Rerunning it alone passed on the first round, so results vary between runs. One plan (disk full) needed a
+second round before it was approved. Median time per incident was about 30 s, at 6 to 10 model calls each.
 
 ## API
 
