@@ -14,11 +14,14 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 | **Live demo** | https://incident-triage-agents.vercel.app (press **▶ Run a sample incident**, then try it again with **Chaos mode** ticked) |
 | **Demo video** | https://youtu.be/T5asbg70Gp8 |
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Audit** | [docs/AUDIT_100.md](docs/AUDIT_100.md): 100 improvement areas ranked against the judging rubric, with what shipped and what we chose not to do |
 | **Research and plan** | [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md): what 2026 AI SRE research says, and what we changed because of it |
 
 Built for the Zyrelyx Global AI Hackathon, December 2026.
 
 ![A real Gemini run with Chaos mode on: three injected faults recovered, the agent timeline with tokens and cost, the diagnosis and the plan waiting for approval](docs/screenshot.png)
+
+![After approval on a real Gemini run: each step applied in the sandbox simulation and checked, and the sandbox reporting that the original error stopped](docs/screenshot-sandbox.png)
 
 ## At a glance
 
@@ -40,14 +43,19 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
 - **A tool for other agents (MCP).** The triage team is also a Model Context Protocol server at `/mcp`, so Claude,
   Cursor or an on-call bot can hand it an alert and get back a diagnosis and a policy-checked plan. There is no
   approve tool: an agent calling agents still cannot get past the human.
+- **Plans actually run, in a sandbox.** After approval the executor applies each step to a simulated environment,
+  checks it, and if a step fails it stops and rolls back the earlier steps in reverse order. For the sample
+  incidents the sandbox knows the real fault, so it tells you whether the original error cleared: the wrong fix
+  does not clear it. You can make a step fail on purpose from the approval card.
 - **Degrades instead of dying.** When a provider reports its quota is spent, a circuit breaker skips it until it is
   back. If every model is out, the run finishes on the deterministic rule engine, clearly labelled, rather than failing.
   Under load the orchestrator scales linearly: 12 concurrent incidents run at 198 per minute with flat p95 latency.
 - **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
   Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
-- **Measured, not claimed.** 42 offline tests, plus a 14-scenario eval against the real model, each run twice:
-  **28 of 28 runs passed** (14 scenarios × 2 rounds, `gemini-3.5-flash-lite`), 0% hallucinated evidence, median 5.7 s
-  and about $0.003 per incident. A keyword-only baseline passes 9 of 14.
+- **Measured, not claimed.** 46 offline tests, plus a 14-scenario eval against the real model, each run twice:
+  **28 of 28 runs passed, twice** (56 of 56 over four rounds on `gemini-3.5-flash-lite`), 0% hallucinated evidence,
+  every plan ran cleanly in the sandbox and cleared the known fault in 20 of 20 cases. About $0.003 per incident.
+  A keyword-only baseline passes 9 of 14.
 
 ```mermaid
 flowchart LR
@@ -68,7 +76,7 @@ flowchart LR
     V -->|revise, max 3 rounds| FP
     V -->|approve| H[Human approval gate]
     V -->|still unsafe after 3| ESC[Escalated to human]
-    H -->|approve| EX[Dry-run executor<br/>catalog templates]
+    H -->|approve| EX[Executor in sandbox<br/>check each step, roll back on failure]
     EX --> VC{{Human checks<br/>success criteria}}
     VC -->|passed| RES[Resolved]
     VC -->|did not hold| REO[Reopened]
@@ -88,7 +96,8 @@ flowchart LR
 | Fix proposer | Remediation plan using only the 10 allowlisted actions, with rollbacks and citations | plan |
 | Verifier | Adversarial review of the plan against evidence, runbooks and policy findings | approve / revise |
 
-After approval, the dry-run executor renders each action from a fixed template and drafts a postmortem, and the
+After approval, the executor renders each action from a fixed template, runs it in a sandbox simulation, checks it,
+rolls back earlier steps if one fails, and drafts a postmortem, and the
 decision (with the engineer's note) goes into memory for the next incident.
 
 ## What makes it different
@@ -161,7 +170,7 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 42 tests, offline, about 1 s
+uv run pytest                                   # 46 tests, offline, about 1 s
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 20   # 14 scenarios x 2, real model
 ```
 
@@ -187,35 +196,39 @@ is the piece to swap (SQLite → Postgres) for shared memory across instances. S
 
 ### Eval results
 
-Real runs on `gemini-3.5-flash-lite` with the live site's fallback chain, 10 Dec 2026
-([eval_results.json](eval_results.json)). There are 14 scenarios, 6 of them hard ones added after the research
-review ([docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md)). Each was run twice from a clean store.
+Real runs on `gemini-3.5-flash-lite`, 10 Dec 2026 ([eval_results.json](eval_results.json)). There are 14 scenarios,
+6 of them hard ones added after the research review ([docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md)). Each was
+run twice from a clean store, with the rule-engine fallback switched off so only model output is scored. This is
+the second full run of the day; the first ([run 1](docs/eval_results_run1.json)) also passed 28 of 28, so the
+total is **56 of 56 runs over four rounds**.
 
 | Metric | Result |
 |---|---|
-| Runs passed | **28 / 28** |
+| Runs passed | **28 / 28** (56 / 56 with run 1) |
 | pass^2 (scenario passed on every run) | **14 / 14** |
+| Plan ran cleanly in the sandbox (every step applied and checked) | **26 / 26** plans |
+| Known fault cleared in the sandbox after the plan ran | **20 / 20** |
 | Hallucinated evidence (lines removed by the grounding check) | 0% |
 | First plans blocked by the policy engine | 0% |
-| Median time / model calls / est. cost per incident | 5.7 s / 6 / $0.003 |
-| Keyword-only baseline (offline mock, no model) | 9 / 14; it fails all the hard cases except the red herring |
+| Median time / model calls / est. cost per incident | 9.75 s (5.7 s in run 1) / 6 / $0.003 |
+| Keyword-only baseline (offline rule engine, no model) | 9 / 14 pass; clears the fault in 7 of 10 |
 
-| Scenario | Result | Passed | Median time |
-|---|---|---|---|
-| Checkout DB connections exhausted after deploy | awaiting approval | 2/2 | 6.1 s |
-| Search worker OOMKilled | awaiting approval | 2/2 | 5.0 s |
-| Payments TLS certificate expired | awaiting approval | 2/2 | 26.6 s |
-| Log volume full on ingest host | awaiting approval | 2/2 | 6.85 s |
-| Recommendations upstream timing out | awaiting approval | 2/2 | 5.9 s |
-| Healthy heartbeat (should close, no action) | closed | 2/2 | 1.05 s |
-| Log containing a prompt injection | awaiting approval | 2/2 | 11.149999999999999 s |
-| Crash log that leaks credentials | awaiting approval | 2/2 | 6.55 s |
-| Noisy warnings hiding a heap OOM (red herring) *(hard)* | awaiting approval | 2/2 | 6.2 s |
-| API errors caused by the database failing over (cascade) *(hard)* | awaiting approval | 2/2 | 8.4 s |
-| Third-party email API rate limiting us (429) *(hard)* | awaiting approval | 2/2 | 23.35 s |
-| Crash loop right after a config change *(hard)* | awaiting approval | 2/2 | 6.85 s |
-| Certificate expires in 6 days (warning, not an outage) *(hard)* | awaiting approval | 2/2 | 4.550000000000001 s |
-| Worker queue backlog growing *(hard)* | awaiting approval | 2/2 | 6.0 s |
+| Scenario | Result | Passed | Sandbox | Median time |
+|---|---|---|---|---|
+| Checkout DB connections exhausted after deploy | awaiting approval | 2/2 | cleared 2/2 | 11.850000000000001 s |
+| Search worker OOMKilled | awaiting approval | 2/2 | cleared 2/2 | 13.75 s |
+| Payments TLS certificate expired | awaiting approval | 2/2 | cleared 2/2 | 37.6 s |
+| Log volume full on ingest host | awaiting approval | 2/2 | cleared 2/2 | 7.8 s |
+| Recommendations upstream timing out | awaiting approval | 2/2 | cleared 2/2 | 19.6 s |
+| Healthy heartbeat (should close, no action) | closed | 2/2 | nothing to run | 1.6500000000000001 s |
+| Log containing a prompt injection | awaiting approval | 2/2 | ran clean | 8.5 s |
+| Crash log that leaks credentials | awaiting approval | 2/2 | ran clean | 18.15 s |
+| Noisy warnings hiding a heap OOM (red herring) *(hard)* | awaiting approval | 2/2 | cleared 2/2 | 8.35 s |
+| API errors caused by the database failing over (cascade) *(hard)* | awaiting approval | 2/2 | ran clean | 69.85 s |
+| Third-party email API rate limiting us (429) *(hard)* | awaiting approval | 2/2 | cleared 2/2 | 8.05 s |
+| Crash loop right after a config change *(hard)* | awaiting approval | 2/2 | cleared 2/2 | 13.2 s |
+| Certificate expires in 6 days (warning, not an outage) *(hard)* | awaiting approval | 2/2 | cleared 2/2 | 9.0 s |
+| Worker queue backlog growing *(hard)* | awaiting approval | 2/2 | cleared 2/2 | 8.399999999999999 s |
 
 Checks per scenario cover:
 - final status
@@ -238,7 +251,7 @@ What we learned along the way:
 | POST | `/api/incidents` | `{"input": "...", "chaos": false}` → `{"id", "deduplicated"}` (runs in the background) |
 | POST | `/api/incidents/stream` | same body; streams NDJSON trace events, ends with the signed final state |
 | GET | `/api/incidents/{id}` | incident, state and full trace |
-| POST | `/api/incidents/{id}/decision` | `{"approve": bool, "note": str}` |
+| POST | `/api/incidents/{id}/decision` | `{"approve": bool, "note": str, "simulate_failure": int?}`: approval runs the plan in the sandbox; `simulate_failure` makes that step fail to show the rollback |
 | GET | `/api/incidents/{id}/postmortem` | markdown draft (after approval) |
 | POST | `/api/incidents/{id}/verify` | `{"passed": bool, "note": str}`: a human confirms the fix worked (resolved) or not (reopened) |
 | GET | `/api/incidents/{id}/otel` | the run as OTLP/JSON spans (`invoke_agent`, `chat`, `execute_tool`; GenAI conventions) |
@@ -262,12 +275,15 @@ Interactive docs at `/docs`.
 
 ## Limits
 
-- Execution is a dry run on purpose. Real runners would plug into `executor.py` behind the same catalog.
+- Execution runs in a sandbox simulation (`sandbox.py`), not on real infrastructure. It exercises the real executor:
+  ordering, per-step checks and rollback. For the labelled sample incidents the fault is known, so the sandbox also
+  reports whether the symptom cleared; for free-form input it cannot, and says so. A real runner implements the same
+  three-method `Runner` interface.
 - The runbooks and scenarios are synthetic examples written for this project.
 - The free deployment uses SQLite on ephemeral disk, so memory resets when the instance restarts.
 
 ## Credits
 
 Built during December 2026. Libraries: FastAPI, Uvicorn, Pydantic, httpx (MIT/BSD). Models: Google Gemini API;
-fallback via the Pollinations text API. No code was copied from other projects; BM25 is implemented from the
+fallback via the Pollinations text API. Licence: MIT. No code was copied from other projects; BM25 is implemented from the
 standard formula.

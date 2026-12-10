@@ -18,9 +18,11 @@ from pydantic import BaseModel, Field
 from .config import load_dotenv
 from .otel import to_otlp
 from .mcp import MCPServer
-from .executor import dry_run, postmortem, verification_plan
+from .executor import execute, postmortem, verification_plan
+from .sandbox import Sandbox, known_fault
+from .redact import redact
 from .llm import LLM, providers_from_env
-from .orchestrator import MAX_INPUT_CHARS, Orchestrator
+from .orchestrator import MAX_INPUT_CHARS, Orchestrator, fingerprint
 from .policy import ACTION_CATALOG
 from .store import Store
 
@@ -60,6 +62,8 @@ class Decision(BaseModel):
     # the incident. The client then sends back the signed snapshot it received.
     snapshot: str | None = Field(default=None, max_length=400_000)
     token: str | None = None
+    # make this numbered step fail in the sandbox, to show stop-and-roll-back
+    simulate_failure: int | None = Field(default=None, ge=1, le=20)
 
 
 def _snapshot_key() -> bytes:
@@ -97,12 +101,41 @@ class RateLimiter:
 SAMPLES = Path(__file__).parent / "samples" / "scenarios.json"
 
 
+def _origin_allowed(origin: str, host: str) -> bool:
+    """Browser requests to /mcp must come from this site itself or an allowlisted origin.
+
+    Comparing Origin with Host alone would not stop DNS rebinding (the attacker controls both), so the
+    host must also be one this deployment is known by.
+    """
+    if origin in {o.strip() for o in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()}:
+        return True
+    known = {"localhost", "127.0.0.1", "[::1]", "testserver"}
+    for var in ("PUBLIC_URL", "VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL", "VERCEL_BRANCH_URL"):
+        v = os.environ.get(var, "").split("://", 1)[-1].strip("/")
+        if v:
+            known.add(v.rsplit(":", 1)[0] if v.count(":") == 1 else v)
+    hostname = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return origin.split("://", 1)[-1] == host and hostname in known
+
+
 def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     load_dotenv()
     orch = orchestrator or Orchestrator(LLM(providers_from_env()), Store(os.environ.get("DB_PATH") or ("/tmp/triage.db" if os.environ.get("VERCEL") else "triage.db")))
     limiter = RateLimiter(int(os.environ.get("RATE_LIMIT_PER_MIN", "6")), 60)
     decisions_lock = threading.Lock()
     app = FastAPI(title="Incident Triage Agents", version="1.0")
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("x-content-type-options", "nosniff")
+        resp.headers.setdefault("x-frame-options", "DENY")
+        resp.headers.setdefault("referrer-policy", "no-referrer")
+        if not request.url.path.startswith(("/docs", "/redoc", "/openapi")):  # the docs pages load a CDN bundle
+            resp.headers.setdefault("content-security-policy",
+                                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                                    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        return resp
 
     @app.get("/", include_in_schema=False)
     def index():
@@ -226,10 +259,22 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             status = "approved" if d.approve else "rejected"
             orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note})
             if d.approve:
-                state["execution"] = dry_run(state["proposal"])
-                orch.store.add_event(iid, "executor", "dry_run", {"steps": state["execution"]})
+                fault = known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", ""))
+                run = execute(state["proposal"], Sandbox(fault, d.simulate_failure))
+                state["execution"] = run["steps"]
+                state["execution_summary"] = {k: run[k] for k in ("mode", "ok", "failed_step", "symptom")}
+                orch.store.add_event(iid, "executor", "dry_run", {"mode": run["mode"], "ok": run["ok"], "steps": run["steps"]})
                 state["verification_plan"] = verification_plan(state["proposal"], state["execution"])
-                orch.store.add_event(iid, "executor", "verification_pending", state["verification_plan"])
+                if run["ok"]:
+                    state["verification_plan"]["sandbox"] = {
+                        "checks_passed": all(s_["check"]["passed"] for s_ in run["steps"]), "symptom": run["symptom"]}
+                    orch.store.add_event(iid, "executor", "verification_pending", state["verification_plan"])
+                else:  # a step failed: earlier steps were rolled back, the incident is open again
+                    status = "reopened"
+                    state["verification_plan"]["status"] = "failed"
+                    state["verification_note"] = f"execution failed at step {run['failed_step']}; earlier steps were rolled back"
+                    orch.store.add_event(iid, "executor", "rolled_back",
+                                         {"failed_step": run["failed_step"], "note": state["verification_note"]})
                 state["postmortem"] = postmortem(iid, state, d.note)
             orch.store.add_event(iid, "memory", "stored",
                                  {"note": f"{status} plan saved; future runs can retrieve it as incident:{iid}"})
@@ -274,6 +319,9 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     def alertmanager(payload: dict, request: Request, bg: BackgroundTasks):
         """Accepts a Prometheus Alertmanager webhook. Firing alerts become one incident input."""
         client = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0]
+        secret = os.environ.get("WEBHOOK_TOKEN")  # set it to require "Authorization: Bearer <token>" from Alertmanager
+        if secret and not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {secret}"):
+            raise HTTPException(401, "missing or wrong webhook token")
         firing = [a for a in payload.get("alerts", []) if a.get("status", payload.get("status")) == "firing"]
         if not firing:
             return {"id": None, "ignored": "no firing alerts"}
@@ -302,7 +350,8 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     # ---------- MCP: the triage team as a tool for other agents ----------
     def _mcp_server(request: Request) -> MCPServer:
         client = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0]
-        base = os.environ.get("PUBLIC_URL") or str(request.base_url).rstrip("/")
+        # a review link only works where the incident store outlives the request (not on serverless instances)
+        base = os.environ.get("PUBLIC_URL") or ("" if os.environ.get("VERCEL") else str(request.base_url).rstrip("/"))
         return MCPServer(orch, allow=lambda: limiter.allow(client), base_url=lambda: base)
 
     @app.post("/mcp")
@@ -310,8 +359,15 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         from fastapi.concurrency import run_in_threadpool
         from fastapi.responses import JSONResponse, Response
 
+        # MCP spec: validate Origin so a web page cannot drive a locally running server (DNS rebinding)
+        origin = request.headers.get("origin")
+        if origin and not _origin_allowed(origin, request.headers.get("host", "")):
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "origin not allowed"}}, 403)
+        raw = await request.body()
+        if len(raw) > 300_000:
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "request too large"}}, 413)
         try:
-            msg = json.loads(await request.body())
+            msg = json.loads(raw)
         except ValueError:
             return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}, 400)
         server = _mcp_server(request)

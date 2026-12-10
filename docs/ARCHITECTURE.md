@@ -23,7 +23,7 @@ flowchart LR
     V -->|revise, max 3 rounds| FP
     V -->|approve| H[Human approval gate]
     V -->|still unsafe after 3| ESC[Escalated to human]
-    H -->|approve| EX[Dry-run executor<br/>catalog templates]
+    H -->|approve| EX[Executor in sandbox<br/>check each step, roll back on failure]
     EX --> VC{{Human checks<br/>success criteria}}
     VC -->|passed| RES[Resolved]
     VC -->|did not hold| REO[Reopened]
@@ -48,7 +48,8 @@ whole run: prompts sizes, outputs, tool calls, retries, provider fallbacks, guar
 | `redact.py` | Removes keys, tokens, passwords, connection-string passwords and emails before any model call. |
 | `digest.py` | Evidence package: deterministic counts and extracts from the input, shown to the analyst and in the UI. |
 | `otel.py` | Exports a run as OpenTelemetry spans (OTLP/JSON, GenAI semantic conventions); prompts and log text are not exported. |
-| `executor.py` | Renders approved actions into commands from fixed templates and runs them as a dry run, then drafts a postmortem. |
+| `executor.py` | Renders approved actions from fixed templates and applies them through a `Runner`: check after each step, stop at the first failure, undo earlier steps newest-first (irreversible steps are flagged for a human). Drafts the postmortem. |
+| `sandbox.py` | The default `Runner`: a deterministic in-memory model of deployments, certificates, disks, volumes, flags, pages and tickets. Knows the real fault of the labelled sample incidents, so it can say whether the symptom cleared. |
 | `store.py` | SQLite: incidents, trace events, memory and metrics. |
 | `mcp.py` | MCP server (stateless Streamable HTTP, JSON-RPC, no SDK dependency). Exposes triage, runbook search, incident lookup and the action catalog; deliberately no approve or execute tool. |
 | `main.py` | FastAPI app: REST API, rate limiting, decisions, metrics, the single-page UI. |
@@ -95,6 +96,9 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 | Daily quota exhausted | The provider's long retry hint opens a circuit breaker: later calls skip it until it is back, with no wasted calls or budget | `test_exhausted_daily_quota_falls_through_immediately` |
 | Every model out of quota | The run finishes on the deterministic rule engine, labelled "rules" and shown as degraded mode in the UI, instead of failing | `test_quota_exhausted_everywhere_degrades_to_rules_not_failure` |
 | Another agent tries to act over MCP | No approve or execute tool exists; triage returns a plan and a review link only | `test_mcp_handshake_and_tool_list`, `test_mcp_triage_returns_plan_but_runs_nothing` |
+| A step fails during execution | Executor stops, later steps are skipped, earlier steps are rolled back in reverse order, the incident reopens and memory records it | `test_failed_step_stops_the_plan_and_rolls_back_earlier_steps` |
+| Plan runs cleanly but is the wrong fix | For known faults the sandbox reports the symptom is still firing, next to the human confirmation | `test_sandbox_wrong_fix_does_not_clear_a_known_fault` |
+| Browser page drives a local MCP server (DNS rebinding) | Origin must match a host this deployment is known by | `test_security_headers_origin_check_and_webhook_token` |
 | Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
 
 ## Scaling path (not built for the demo)
@@ -106,6 +110,6 @@ not the bottleneck; the model provider's rate limit is.
 - Swap the in-process background task for a queue (Redis/SQS) and run workers horizontally; the orchestrator is
   already stateless between steps because all state lives in the store.
 - Swap SQLite for Postgres, and BM25 for a vector or hybrid index once the runbook corpus is large.
-- Replace the dry-run executor with real runners (Kubernetes API, PagerDuty, feature-flag service) behind the
+- Replace the sandbox with real runners (Kubernetes API, PagerDuty, feature-flag service) behind the
   same catalog, keeping the template-only rendering rule.
 - Add auth and per-team runbook namespaces.

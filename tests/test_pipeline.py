@@ -352,3 +352,49 @@ def test_quota_exhausted_everywhere_degrades_to_rules_not_failure(make):
         assert OutOfQuota.calls == 1  # circuit opened after the first 429, later agents skipped it
     finally:
         llm_mod._OPEN_UNTIL.clear()
+
+
+def _plan(client, text=LOG):
+    iid = client.post("/api/incidents", json={"input": text}).json()["id"]
+    assert client.get(f"/api/incidents/{iid}").json()["status"] == "awaiting_approval"
+    return iid
+
+
+def test_sandbox_executes_checks_each_step_and_reports_the_symptom(make):
+    import json as _json
+    from triage_agent.main import SAMPLES
+
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    sample = _json.loads(SAMPLES.read_text())[0]  # db-pool: cured by rollback_deploy or scale_replicas
+    iid = _plan(client, sample["input"])
+    r = client.post(f"/api/incidents/{iid}/decision", json={"approve": True}).json()
+    st = client.get(f"/api/incidents/{iid}").json()["state"]
+    assert r["status"] == "approved" and st["execution_summary"]["mode"] == "sandbox simulation"
+    assert all(s["status"] == "applied" and s["check"]["passed"] for s in st["execution"])
+    assert st["verification_plan"]["sandbox"]["symptom"]["cleared"] is True
+
+
+def test_failed_step_stops_the_plan_and_rolls_back_earlier_steps(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = _plan(client)
+    r = client.post(f"/api/incidents/{iid}/decision", json={"approve": True, "simulate_failure": 2}).json()
+    inc = client.get(f"/api/incidents/{iid}").json()
+    steps = inc["state"]["execution"]
+    assert r["status"] == "reopened" and inc["state"]["execution_summary"]["failed_step"] == 2
+    assert steps[0]["status"] == "rolled_back" and steps[1]["status"] == "failed"
+    assert any(e["kind"] == "rolled_back" for e in inc["events"])
+    # it is open again, not waiting for a human "checks passed"
+    assert client.post(f"/api/incidents/{iid}/verify", json={"passed": True}).status_code == 409
+
+
+def test_sandbox_wrong_fix_does_not_clear_a_known_fault():
+    from triage_agent.executor import execute
+    from triage_agent.sandbox import Sandbox
+
+    fault = {"scenario": "tls", "title": "t", "cures": ["rotate_certificate"]}
+    run = execute({"actions": [{"action": "restart_service", "params": {"service": "edge"}, "rollback": ""}]}, Sandbox(fault))
+    assert run["ok"] and run["symptom"]["cleared"] is False
+    run = execute({"actions": [{"action": "rotate_certificate", "params": {"domain": "a.example.com"}, "rollback": "x"}]}, Sandbox(fault))
+    assert run["symptom"]["cleared"] is True

@@ -1,8 +1,11 @@
-"""Runs an approved plan in dry-run mode and drafts a postmortem.
+"""Runs an approved plan and drafts a postmortem.
 
 Commands are rendered from the policy catalog's templates, never from model text,
-so a prompt-injected log cannot smuggle a shell command into execution. Live
-execution is out of scope for the demo: wiring a real runner would plug in here.
+so a prompt-injected log cannot smuggle a shell command into execution.
+
+`execute` applies each step through a Runner (by default the sandbox simulation in
+sandbox.py), runs the step's verification check, and on a failed step stops and rolls
+back the steps before it in reverse order. A real runner plugs in behind the same interface.
 """
 from __future__ import annotations
 
@@ -26,6 +29,40 @@ def dry_run(plan: dict[str, Any]) -> list[dict[str, Any]]:
             "status": "dry_run_ok",
         })
     return steps
+
+
+def execute(plan: dict[str, Any], runner) -> dict[str, Any]:
+    """Apply the plan step by step. Stop at the first failure and undo earlier steps, newest first."""
+    steps = dry_run(plan)
+    actions = plan.get("actions", [])
+    done: list[tuple[dict, dict, Any]] = []
+    failed_at = None
+    for step, a in zip(steps, actions):
+        params = a.get("params") or {}
+        token = runner.snapshot() if hasattr(runner, "snapshot") else None
+        try:
+            step["output"] = runner.apply(a["action"], params)
+            ok, out = runner.check(a["action"], params)
+            step["check"] = {"passed": ok, "output": out}
+            if not ok:
+                raise RuntimeError(f"verification check failed: {out}")
+            step["status"] = "applied"
+            done.append((step, a, token))
+        except Exception as e:  # a runner may fail in any way; the plan must still end in a known state
+            step["status"], step["error"], failed_at = "failed", str(e), step["step"]
+            break
+    if failed_at is not None:
+        for step in steps[failed_at:]:
+            step["status"] = "skipped"
+        for step, a, token in reversed(done):
+            if step["risk"] == "high":
+                step["status"] = "applied (irreversible, not rolled back: needs a human)"
+                continue
+            step["rollback_output"] = runner.undo(a["action"], a.get("params") or {}, token)
+            step["status"] = "rolled_back"
+    symptom = runner.symptom() if failed_at is None and hasattr(runner, "symptom") else None
+    return {"mode": "sandbox simulation", "ok": failed_at is None, "failed_step": failed_at, "steps": steps,
+            "symptom": symptom}
 
 
 def verification_plan(plan: dict[str, Any], execution: list[dict[str, Any]]) -> dict[str, Any]:
@@ -57,7 +94,7 @@ _Generated {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}. Draft for human
 ## Evidence
 {evidence or '    (none)'}
 
-## Remediation (approved by a human, executed as dry run)
+## Remediation (approved by a human, run in the sandbox simulation)
 {p.get('summary', '')}
 
 {steps}

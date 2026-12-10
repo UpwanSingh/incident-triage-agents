@@ -82,7 +82,8 @@ def summarize(inc: dict[str, Any], base_url: str = "") -> dict[str, Any]:
         "usage": st.get("usage"),
         "next_step": (
             "A human must approve this plan before anything runs."
-            + (f" Review it at {base_url}/?incident={inc['id']}" if base_url else "")
+            + (f" Review it at {base_url}/?incident={inc['id']}" if base_url else
+               " To review and approve, paste the same logs into the web UI.")
             if inc["status"] == "awaiting_approval" else None
         ),
     }

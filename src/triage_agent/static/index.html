@@ -114,21 +114,24 @@
   <section class="panel">
     <div class="pipe" id="pipe"></div>
     <div id="detail"><div class="guide">
-      <h3>For judges: three things to try (about a minute each)</h3>
+      <h3>For judges: four things to try (about a minute each)</h3>
       <ol>
-        <li><b>Run a sample incident</b> (button at the top). Watch five agents work, then approve the plan to see the dry run and postmortem.</li>
+        <li><b>Run a sample incident</b> (button at the top). Watch five agents work, then approve the plan. It runs step by step in a sandbox simulation, each step is checked, and the sandbox tells you whether the original error cleared. Then confirm the fix.</li>
         <li>Tick <b>Chaos mode</b> and run it again. The primary model "goes down", times out, returns broken JSON and invents a log line. Watch the retries, the provider fallback and the guardrail recover, step by step.</li>
+        <li>Run a sample again, tick <b>Make the last step fail</b> before approving, and watch the executor stop and roll back the earlier steps.</li>
         <li>Try <b>Log containing a prompt injection</b>. The log tells the agents to run a shell command; the catalog, policy engine, verifier and human gate stop it.</li>
       </ol>
       <p class="muted small">Every step is traced below the results: tool calls, retries, fallbacks, guardrail hits, tokens and timing.
-      Runs use the live model shown at the top right. Source and architecture: <a href="https://github.com/UpwanSingh/incident-triage-agents" target="_blank">GitHub</a>.</p>
+      Runs use the live model shown at the top right.</p>
+      <p class="muted small"><b>Use it from another agent:</b> this app is also an MCP server. In Claude Code run
+      <code>claude mcp add --transport http incident-triage <span id="mcpurl"></span></code>, then ask it to triage some logs. There is no approve tool, so the human gate holds. Source and architecture: <a href="https://github.com/UpwanSingh/incident-triage-agents" target="_blank">GitHub</a>.</p>
     </div></div>
   </section>
 </main>
 <script>
 const STAGES = [
   ['router','Router'], ['log_analyst','Log analyst'], ['runbook_retriever','Runbook retriever'],
-  ['fix_proposer','Fix proposer'], ['policy','Policy engine'], ['verifier','Verifier'], ['human','Human gate'], ['executor','Dry run'], ['check','Verified']
+  ['fix_proposer','Fix proposer'], ['policy','Policy engine'], ['verifier','Verifier'], ['human','Human gate'], ['executor','Sandbox run'], ['check','Verified']
 ];
 let current = null, timer = null;
 const $ = id => document.getElementById(id);
@@ -215,7 +218,7 @@ function renderPipe(inc) {
 renderPipe(null);
 
 const STATUS_TEXT = {
-  running: 'Agents working…', awaiting_approval: 'Waiting for your approval', approved: 'Approved and dry-run: confirm the fix worked', resolved: 'Resolved: fix verified by a human', reopened: 'Reopened: the fix did not hold',
+  running: 'Agents working…', awaiting_approval: 'Waiting for your approval', approved: 'Approved and run in the sandbox: confirm the fix worked', resolved: 'Resolved: fix verified by a human', reopened: 'Reopened: the fix failed or did not hold',
   rejected: 'Rejected by human', escalated: 'Escalated: agents could not produce a safe plan', failed: 'Failed', closed: 'Closed: no action needed'
 };
 
@@ -303,13 +306,20 @@ function renderDetail(inc) {
   }
   if (inc.status === 'awaiting_approval') {
     h += `<div class="card" style="margin-top:12px;border-color:var(--warn)"><h3>Your decision</h3>
-      <div class="small muted" style="margin-bottom:8px">Nothing has been executed. Approving runs the plan as a dry run and saves it to memory; rejecting saves your note so future proposals learn from it.</div>
+      <div class="small muted" style="margin-bottom:8px">Nothing has been executed. Approving runs the plan step by step in a sandbox simulation, checks each step, and saves the decision to memory; rejecting saves your note so future proposals learn from it.</div>
       <input type="text" id="note" placeholder="Note for the record (optional)">
+      <label class="small muted" style="display:block;margin-top:6px"><input type="checkbox" id="simfail"> Make the last step fail in the sandbox, to see the executor stop and roll back</label>
       <div class="row"><button class="good" id="approve">Approve plan</button><button class="bad" id="reject">Reject</button></div></div>`;
   }
   if (s.execution) {
-    h += `<div class="card" style="margin-top:12px;border-color:var(--good)"><h3>Dry-run execution <span class="muted small">commands rendered from catalog templates, not model text</span></h3>
-      <pre>${s.execution.map(x => `$ ${esc(x.command)}    # ${esc(x.risk)} risk, ${esc(x.status)}`).join('\n')}</pre>
+    const sum = s.execution_summary || {ok: true, mode: 'dry run'};
+    const mark = x => x.status === 'applied' ? '✓' : x.status === 'failed' ? '✗' : x.status === 'rolled_back' ? '↩' : x.status === 'skipped' ? '·' : '!';
+    h += `<div class="card" style="margin-top:12px;border-color:${sum.ok ? 'var(--good)' : 'var(--bad)'}"><h3>Execution <span class="badge">${esc(sum.mode)}</span> <span class="muted small">commands rendered from catalog templates, not model text · each step is checked · a failure rolls back earlier steps</span></h3>
+      <pre>${s.execution.map(x => `${mark(x)} $ ${esc(x.command)}    # ${esc(x.risk)} risk, ${esc(x.status)}` +
+        (x.output ? `\n    ${esc(x.output)}` : '') + (x.error ? `\n    error: ${esc(x.error)}` : '') +
+        (x.check ? `\n    check: ${x.check.passed ? 'passed' : 'FAILED'} · ${esc(x.check.output)}` : '') +
+        (x.rollback_output ? `\n    rollback: ${esc(x.rollback_output)}` : '')).join('\n')}</pre>
+      ${sum.ok ? '' : `<div style="color:var(--bad)"><b>Step ${sum.failed_step} failed. Earlier steps were rolled back and the incident is open again.</b></div>`}
       <div class="row"><a href="#" onclick="showPM(event)">Open postmortem draft</a></div></div>`;
   }
   const vp = s.verification_plan;
@@ -318,6 +328,7 @@ function renderDetail(inc) {
     h += `<div class="card checkbox" style="margin-top:12px;border-color:${col}"><h3>Confirm the fix worked <span class="muted small">agents never declare victory: a human checks, then the incident closes</span></h3>
       ${vp.criteria.map(c => `<div class="small">${vp.status==='passed'?'☑':'☐'} ${esc(c)}</div>`).join('')}
       <pre>${vp.checks.map(c => `$ ${esc(c.command)}    # verifies step ${c.step} (${esc(c.action)})`).join('\n')}</pre>
+      ${vp.sandbox ? `<div class="small" style="margin:6px 0">Sandbox says: step checks ${vp.sandbox.checks_passed ? '<b style="color:var(--good)">passed</b>' : '<b style="color:var(--bad)">failed</b>'}${vp.sandbox.symptom ? ` · <b style="color:${vp.sandbox.symptom.cleared ? 'var(--good)' : 'var(--bad)'}">${esc(vp.sandbox.symptom.detail)}</b>` : ' · this is free-form input, so the sandbox cannot tell whether the symptom cleared'}. The decision is still yours.</div>` : ''}
       ${vp.status === 'pending' ? `<input type="text" id="vnote" placeholder="What did you see? (optional)">
         <div class="row"><button class="good" id="vpass">Checks passed</button><button class="bad" id="vfail">Fix did not hold</button></div>`
         : `<div style="color:${col}"><b>${vp.status === 'passed' ? 'Verified: resolved' : 'Failed: reopened, and memory records that this fix did not hold'}</b>${s.verification_note ? ` · ${esc(s.verification_note)}` : ''}</div>`}</div>`;
@@ -356,9 +367,11 @@ async function verifyFix(passed) {
 
 async function decide(approve) {
   const note = $('note')?.value || '';
+  const n = (live?.state?.proposal?.actions || []).length;
+  const simulate_failure = approve && $('simfail')?.checked && n ? n : undefined;
   try {
     const r = await api(`/api/incidents/${current}/decision`, {method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({approve, note, ...(signed[current] || {})})});
+      body: JSON.stringify({approve, note, simulate_failure, ...(signed[current] || {})})});
     signed[current] = {snapshot: r.snapshot, token: r.token};
     live = r.incident; renderPipe(live); renderDetail(live);
   } catch (e) { alert(e.message); }
@@ -393,6 +406,7 @@ async function loadMetrics() {
     ['Avg agent call', `${m.agent_call_latency_ms.avg} ms`], ['Pipeline p50', `${m.pipeline_seconds.p50} s`],
   ].map(([l,v]) => `<div><b>${esc(v)}</b>${esc(l)}</div>`).join('');
 }
+if ($('mcpurl')) $('mcpurl').textContent = location.origin + '/mcp';
 loadRecent(); loadMetrics();
 // deep link from the MCP tool: /?incident=<id> opens that incident for review
 { const q = new URLSearchParams(location.search).get('incident');

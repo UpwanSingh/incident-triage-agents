@@ -50,3 +50,20 @@ def test_mcp_errors_and_search(make):
     hits = rpc(c, "tools/call", {"name": "search_runbooks", "arguments": {"query": "too many connections"}})["result"]["structuredContent"]["results"]
     assert hits and hits[0]["id"]
     assert "rollback_deploy" in rpc(c, "tools/call", {"name": "list_actions"})["result"]["structuredContent"]
+
+
+def test_security_headers_origin_check_and_webhook_token(make, monkeypatch):
+    orch, _ = make()
+    c = TestClient(create_app(orch))
+    h = c.get("/api/health").headers
+    assert h["x-content-type-options"] == "nosniff" and "frame-ancestors 'none'" in h["content-security-policy"]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    assert c.post("/mcp", json=body, headers={"origin": "https://evil.example"}).status_code == 403
+    assert c.post("/mcp", json=body, headers={"origin": "http://testserver"}).status_code == 200
+    # DNS rebinding: Origin and Host agree but the host is not one this deployment is known by
+    assert c.post("/mcp", json=body, headers={"origin": "http://rebind.evil.example", "host": "rebind.evil.example"}).status_code == 403
+    assert c.post("/mcp", content=b"x" * 300_001).status_code == 413
+    monkeypatch.setenv("WEBHOOK_TOKEN", "t0ken")
+    alert = {"status": "firing", "alerts": [{"status": "firing", "labels": {"alertname": "X", "service": "api"}}]}
+    assert c.post("/api/webhooks/alertmanager", json=alert).status_code == 401
+    assert c.post("/api/webhooks/alertmanager", json=alert, headers={"authorization": "Bearer t0ken"}).status_code == 202
