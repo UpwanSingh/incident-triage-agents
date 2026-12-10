@@ -55,7 +55,13 @@ def log_analyst(prompt: str) -> dict:
         if svc:
             break
     ts = re.search(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}", text)
+    wants_probes = "A live service is attached" in prompt and "<observations>" not in prompt
     return {
+        "probes": ["service_health", "resource_usage"] if wants_probes else [],
+        "confidence": 0.6 if pat else 0.3,
+        "hypotheses": [{"cause": cause, "verdict": "supported", "reason": f"rule matched: {evidence[0][:80] if evidence else ''}"},
+                       {"cause": "a recent deploy introduced a regression", "verdict": "ruled_out",
+                        "reason": "mock: not checked by the rule engine"}] if pat else [],
         "service": svc.group(1) if svc else "unknown",
         "error_type": err,
         "severity": sev,
@@ -102,7 +108,7 @@ def fix_proposer(prompt: str) -> dict:
                for a, f, rb in PLAYBOOK.get(analysis.get("error_type"), [])]
     if not actions:
         actions = [{"action": "open_ticket", "params": {"title": f"Investigate {svc} errors"}, "rationale": "mock", "rollback": ""}]
-    if analysis.get("severity") in ("sev1", "sev2"):
+    if analysis.get("severity") in ("sev1", "sev2") or analysis.get("confidence", 1) < 0.5:
         actions.append({"action": "page_oncall", "params": {"team": svc}, "rationale": "escalation policy", "rollback": ""})
     criteria = [f"no {analysis.get('error_type', 'error')} errors from {svc} for 10 minutes"]
     return {"summary": f"Mock plan for {analysis.get('error_type')} on {svc}", "actions": actions,

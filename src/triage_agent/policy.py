@@ -54,6 +54,7 @@ ACTION_CATALOG: dict[str, ActionSpec] = {
 SAFE_CLEAR_PATHS = ("/var/log", "/tmp")
 NON_REMEDIATING = {"page_oncall", "open_ticket"}
 MAX_REPLICAS = 50
+LOW_CONFIDENCE = 0.5
 
 
 @dataclass
@@ -101,6 +102,10 @@ def check_proposal(proposal: dict[str, Any], analysis: dict[str, Any], retrieved
     if remediating and not [c for c in proposal.get("success_criteria", []) if str(c).strip()]:
         v.append(Violation("success_criteria_required",
                            "a plan that changes the system must say how to confirm it worked (success_criteria)"))
+    low = min(float(analysis.get("confidence", 1) or 0), float(proposal.get("confidence", 1) or 0))
+    if low < LOW_CONFIDENCE and not any(a.get("action") == "page_oncall" for a in actions):
+        v.append(Violation("low_confidence_needs_a_human",
+                           f"confidence is {low:.2f} (below {LOW_CONFIDENCE}): the plan must page on-call so an engineer checks the diagnosis"))
     if analysis.get("severity") in ("sev1", "sev2") and not any(a.get("action") == "page_oncall" for a in actions):
         v.append(Violation("escalation_required", f"{analysis.get('severity')} requires a page_oncall step"))
     return v

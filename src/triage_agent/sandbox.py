@@ -40,6 +40,15 @@ def known_fault(fingerprint_of: Any, raw_input: str) -> dict[str, Any] | None:
     return None
 
 
+def fault_by_id(scenario_id: str) -> dict[str, Any] | None:
+    """The fault for a scenario the caller named (the "Break it" button), rather than one recognised from its input."""
+    for sc in json.loads(SCENARIOS.read_text()):
+        if sc["id"] == scenario_id:
+            cures = [a for a in sc["expect"].get("action_any", []) if a not in NON_REMEDIATING]
+            return {"scenario": sc["id"], "title": sc["title"], "cures": cures} if cures else None
+    return None
+
+
 class Sandbox:
     """In-memory world. Deterministic, so runs are reproducible and testable."""
 

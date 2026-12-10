@@ -20,7 +20,8 @@ from .otel import to_otlp
 from .mcp import MCPServer
 from .executor import execute, postmortem, verification_plan
 from .sandbox import Sandbox, known_fault
-from .target import LiveTarget
+from .sandbox import fault_by_id
+from .target import BREAKABLE, SERVICE_NAMES, LiveTarget
 from .redact import redact
 from .llm import LLM, providers_from_env
 from .orchestrator import MAX_INPUT_CHARS, Orchestrator, fingerprint
@@ -30,9 +31,24 @@ from .store import Store
 STATIC = Path(__file__).parent / "static"
 
 
+class RunbookIn(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=6000)
+
+
 class IncidentIn(BaseModel):
     input: str = Field(min_length=1, max_length=MAX_INPUT_CHARS)
     chaos: bool = False  # inject provider outage, timeout, bad JSON and a hallucination into this run
+    target: str | None = Field(default=None, max_length=40)  # scenario id from /api/target/break: which fault the live service has
+    runbooks: list[RunbookIn] = Field(default_factory=list, max_length=5)  # the team's own runbooks for this run
+
+    def run_args(self) -> dict:
+        return {"chaos": self.chaos, "target_scenario": self.target if self.target in BREAKABLE else None,
+                "extra_runbooks": [r.model_dump() for r in self.runbooks]}
+
+
+class BreakIn(BaseModel):
+    scenario: str = Field(max_length=40)
 
 
 def alerts_to_text(alerts: list[dict], common: dict) -> str:
@@ -158,7 +174,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             raise HTTPException(429, "rate limit: try again in a minute")
         iid, dup = orch.start(body.input)
         if not dup:
-            bg.add_task(orch.run, iid, body.chaos)
+            bg.add_task(lambda: orch.run(iid, **body.run_args()))
         return {"id": iid, "deduplicated": dup}
 
     @app.post("/api/incidents/stream")
@@ -178,7 +194,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         def worker():
             try:
                 if not dup:
-                    orch.run(iid, body.chaos)
+                    orch.run(iid, **body.run_args())
             finally:
                 q.put(None)
 
@@ -249,6 +265,21 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             raise HTTPException(404, "incident not found on this instance")
         return inc
 
+    @app.get("/api/target")
+    def target_info():
+        return {"breakable": [{"id": b, "service": SERVICE_NAMES[b], "title": (fault_by_id(b) or {}).get("title", b)} for b in BREAKABLE]}
+
+    @app.post("/api/target/break")
+    def target_break(b: BreakIn):
+        """Start the live service, break it with the chosen fault, and return what it logs: a real incident to triage."""
+        if b.scenario not in BREAKABLE:
+            raise HTTPException(400, f"scenario must be one of {BREAKABLE}")
+        t = LiveTarget(fault_by_id(b.scenario))
+        try:
+            return {"scenario": b.scenario, "service": SERVICE_NAMES[b.scenario], "health": t.probe(), "input": t.incident_log()}
+        finally:
+            t.close()
+
     @app.post("/api/incidents/{iid}/decision")
     def decide(iid: str, d: Decision):
         with decisions_lock:  # one decision per incident, even under concurrent clicks
@@ -260,7 +291,8 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             status = "approved" if d.approve else "rejected"
             orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note})
             if d.approve:
-                fault = known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", ""))
+                fault = (fault_by_id(state["target_scenario"]) if state.get("target_scenario")
+                         else known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", "")))
                 # A sample incident has a known fault, so it runs against a live target: a real service that is
                 # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
                 target = None

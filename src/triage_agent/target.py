@@ -33,13 +33,30 @@ DB_MAX_CONNECTIONS = 40
 CONNS_PER_REPLICA = 5
 UPSTREAM_TIMEOUT_S = 0.05
 MB = 1024 * 1024
+OBSERVE_TOOLS = {
+    "service_health": "GET /health: is the service up, how many test requests fail, and the first error",
+    "recent_logs": "GET /obs/logs: the service's own most recent log lines",
+    "recent_changes": "GET /obs/changes: deploys, scaling and config changes, newest last",
+    "resource_usage": "GET /obs/resources: database connections, memory, disk, certificate, dependency and queue figures",
+}
+SERVICE_NAMES = {"db-pool": "checkout-api", "oom": "search-worker", "red-herring": "profile-api", "tls": "payments-gateway",
+                 "cert-warning": "payments-gateway", "disk": "ingest-01", "timeout": "recommendations",
+                 "rate-limit": "notifier", "config-crash": "orders-api", "queue-backlog": "email-worker"}
+BREAKABLE = ["db-pool", "oom", "tls", "disk", "timeout", "config-crash", "queue-backlog"]
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 class Service:
     """The thing being operated on. All state is real resources under `root`."""
 
-    def __init__(self, root: Path):
-        self.root = root
+    def __init__(self, root: Path, name: str = "app"):
+        self.root, self.name = root, name
+        self.log: list[str] = []       # the service's own log, written as requests succeed or fail
+        three_days_ago = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3 * 86400))
+        self.changes: list[str] = [f"{three_days_ago} service=deployer msg=\"{name} v2.13.2 rolled out, replicas 4 (stable for 3 days)\""]
         self.lock = threading.RLock()
         self.version, self.previous_version = "v2.14.0", "v2.13.2"
         self.replicas, self.previous_replicas = 4, 4
@@ -121,11 +138,45 @@ class Service:
                     self.work(i)
                 except Exception as e:  # health reports whatever really went wrong
                     errors.append(str(e))
+            if errors:
+                self._log("error", f"err=\"{errors[0]}\"")
+                self._log("error", f"msg=\"{len(errors)} of 12 requests failed\"")
+            else:
+                self._log("info", "msg=\"12 of 12 requests served\"")
         days = round((self.cert_not_after - time.time()) / 86400)
-        warnings = [f"certificate expires in {days} days"] if 0 <= days < 30 else []
+        warnings = [f"certificate expires in {days} days"] if self.cert_not_after > time.time() and days < 30 else []
+        for w in warnings:
+            self._log("warn", f"msg=\"{w}\"")
         return {"ok": not errors, "failed_requests": f"{len(errors)}/12", "error": errors[0] if errors else None,
                 "warnings": warnings, "version": self.version, "replicas": self.replicas,
                 "db_connections": f"{len(self.conns)}/{DB_MAX_CONNECTIONS}"}
+
+    def _log(self, level: str, text: str) -> None:
+        self.log.append(f"{_now()} service={self.name} level={level} {text}")
+        del self.log[:-40]
+
+    def _change(self, who: str, text: str) -> None:
+        self.changes.append(f"{_now()} service={who} msg=\"{text}\"")
+
+    def resources(self) -> dict[str, Any]:
+        with self.lock:
+            days = round((self.cert_not_after - time.time()) / 86400)
+            return {"replicas": self.replicas, "replicas_without_db_connection": self.starved_replicas,
+                    "db_connections": f"{len(self.conns)}/{DB_MAX_CONNECTIONS} (each replica needs {CONNS_PER_REPLICA})",
+                    "memory": f"workload needs {self.workload_mb}Mi, limit {self.memory_limit_mb}Mi",
+                    "disk": f"{self.disk_used() // 1024} of {self.disk_quota // 1024} KiB used",
+                    "certificate": f"expires in {days} days" if self.cert_not_after > time.time() else "EXPIRED",
+                    "dependency_latency_ms": round(self.upstream_load / max(self.replicas, 1) * 1000),
+                    "dependency_timeout_ms": int(UPSTREAM_TIMEOUT_S * 1000),
+                    "dependency_rate_limited": self.upstream_rate_limited,
+                    "queue": f"{self.arrivals_per_s} jobs/s arriving, {(self.replicas - self.stuck_workers) * self.per_worker_per_s} jobs/s capacity, {self.stuck_workers} workers stuck",
+                    "feature_flags_on": sorted(self.flags), "config_valid": self._config_ok()}
+
+    def _config_ok(self) -> bool:
+        try:
+            return isinstance(json.loads(self.config.read_text()).get("pool"), int)
+        except ValueError:
+            return False
 
     # ---- the fault of the incident ----
 
@@ -133,9 +184,11 @@ class Service:
         with self.lock:
             if scenario == "db-pool":
                 self.previous_replicas, self.replicas = 4, 12
+                self._change("deployer", f"{self.name} v2.14.0 rolled out, replicas 4 -> 12")
                 self._connect()
             elif scenario in ("oom", "red-herring"):
                 self.previous_workload_mb, self.workload_mb = 4, 24
+                self._change("deployer", f"{self.name} v2.14.0 rolled out, batch size 100 -> 600")
             elif scenario == "tls":
                 self.cert_not_after = time.time() - 3600
             elif scenario == "cert-warning":
@@ -144,10 +197,12 @@ class Service:
                 self.fill_disk()
             elif scenario == "timeout":
                 self.upstream_load = 0.24
+                self._change("traffic", f"requests to the {self.name} dependency doubled since 09:00")
             elif scenario == "rate-limit":
                 self.upstream_rate_limited = True
             elif scenario == "config-crash":
                 self.config.write_text('{"pool": "twenty", "mode": "normal"}')
+                self._change("config", f"{self.name} config reloaded: pool changed from 20 to twenty")
             elif scenario == "queue-backlog":
                 self.stuck_workers = 2
 
@@ -254,7 +309,7 @@ class LiveTarget:
     def __init__(self, fault: dict[str, Any] | None = None, fail_step: int | None = None):
         self.fault, self.fail_step = fault, fail_step
         self.root = Path(tempfile.mkdtemp(prefix="target-"))
-        self.service = svc = Service(self.root)
+        self.service = svc = Service(self.root, SERVICE_NAMES.get((fault or {}).get("scenario", ""), "app"))
         self.applied: list[str] = []
         self.requests: list[dict[str, Any]] = []
         self._n = 0
@@ -278,6 +333,12 @@ class LiveTarget:
                     return self._send(200 if h["ok"] else 503, h)
                 if self.path == "/admin/snapshot":
                     return self._send(200, svc.snapshot())
+                if self.path == "/obs/logs":
+                    return self._send(200, {"lines": svc.log[-12:]})
+                if self.path == "/obs/changes":
+                    return self._send(200, {"lines": svc.changes[-6:]})
+                if self.path == "/obs/resources":
+                    return self._send(200, svc.resources())
                 self._send(404, {"error": "not found"})
 
             def do_POST(self):
@@ -300,7 +361,7 @@ class LiveTarget:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         if fault:
             svc.break_with(fault["scenario"])
 
@@ -346,6 +407,22 @@ class LiveTarget:
         code, data = self._http("GET", "/health")
         return {"status": code, "ok": code == 200, "failed_requests": data.get("failed_requests"),
                 "error": data.get("error"), "warnings": data.get("warnings", [])}
+
+    def observe(self, tool: str) -> str:
+        """Read-only investigation tools for the agents. Every one is a real GET against the service."""
+        if tool == "service_health":
+            code, d = self._http("GET", "/health")
+            return f"GET /health -> {code}: failed_requests={d.get('failed_requests')} error={d.get('error')} warnings={d.get('warnings')}"
+        path = {"recent_logs": "/obs/logs", "recent_changes": "/obs/changes", "resource_usage": "/obs/resources"}[tool]
+        code, d = self._http("GET", path)
+        return "\n".join(d["lines"]) if "lines" in d else json.dumps(d)
+
+    def incident_log(self) -> str:
+        """What this broken service would send to the pager: its recent changes and its own error lines."""
+        self.probe()
+        self.probe()
+        with self.service.lock:
+            return "\n".join(self.service.changes[1:] + self.service.log[-4:])
 
     def symptom(self) -> dict[str, Any] | None:
         if not self.fault:

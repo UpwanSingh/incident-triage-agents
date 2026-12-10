@@ -451,3 +451,96 @@ def test_live_target_wrong_fix_does_not_clear_the_fault():
         assert run["ok"] and not run["symptom"]["cleared"] and "OOMKilled" in run["symptom"]["detail"]
     finally:
         t.close()
+
+
+# ---------- investigation tools, hypotheses, confidence, hybrid search, own runbooks ----------
+
+def test_analyst_inspects_the_live_service_before_diagnosing(make):
+    import json as _json
+    from triage_agent.main import SAMPLES
+
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = _plan(client, _json.loads(SAMPLES.read_text())[0]["input"])  # a sample: a live service is attached
+    inc = client.get(f"/api/incidents/{iid}").json()
+    a = inc["state"]["results"]["log_analyst"]
+    calls = [e for e in inc["events"] if e["agent"] == "log_analyst" and e["kind"] == "tool_call"]
+    assert a["probes"] == ["service_health", "resource_usage"] and len(calls) == 2
+    assert "GET /health -> 503" in calls[0]["payload"]["output"]          # a real request to a really broken service
+    assert "40/40" in calls[1]["payload"]["output"]                      # the real connection limit, really hit
+    assert a["hypotheses"] and {h["verdict"] for h in a["hypotheses"]} == {"supported", "ruled_out"}
+    assert "probe_tools" not in inc["state"]
+
+
+def test_free_form_input_has_no_live_service_and_no_probes(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = _plan(client, "2026-01-01T00:00:00Z service=billing level=error msg=\"connection pool exhausted (9/9)\"")
+    inc = client.get(f"/api/incidents/{iid}").json()
+    assert inc["state"]["results"]["log_analyst"]["probes"] == []
+    assert not [e for e in inc["events"] if e["agent"] == "log_analyst" and e["kind"] == "tool_call"]
+
+
+def test_evidence_may_quote_an_observation_but_not_an_invented_line(make):
+    orch, _ = make()
+    from triage_agent.orchestrator import RunContext
+
+    iid, _ = orch.start("service=a level=error msg=\"boom\"")
+    ctx = RunContext(orch, iid)
+    out = orch._ground_evidence(ctx, {"evidence": ["GET /health -> 503: x", "made up line"]},
+                                "service=a level=error msg=\"boom\"\nGET /health -> 503: x")
+    assert out["evidence"] == ["GET /health -> 503: x"]
+
+
+def test_low_confidence_plan_must_page_a_human():
+    from triage_agent.policy import check_proposal
+
+    plan = {"actions": [{"action": "open_ticket", "params": {"title": "look"}}], "citations": ["x"], "confidence": 0.9}
+    rules = [v.rule for v in check_proposal(plan, {"severity": "sev3", "confidence": 0.3}, {"x"})]
+    assert "low_confidence_needs_a_human" in rules
+    plan["actions"].append({"action": "page_oncall", "params": {"team": "sre"}})
+    assert "low_confidence_needs_a_human" not in [v.rule for v in check_proposal(plan, {"severity": "sev3", "confidence": 0.3}, {"x"})]
+
+
+def test_break_it_returns_a_real_incident_and_the_fix_runs_against_the_same_fault(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    b = client.post("/api/target/break", json={"scenario": "disk"}).json()
+    assert b["health"]["status"] == 503 and "No space left on device" in b["input"]
+    assert client.post("/api/target/break", json={"scenario": "nope"}).status_code == 400
+    r = client.post("/api/incidents", json={"input": b["input"], "target": "disk"}).json()
+    inc = client.get(f"/api/incidents/{r['id']}").json()
+    assert inc["status"] == "awaiting_approval" and inc["state"]["target_scenario"] == "disk"
+    client.post(f"/api/incidents/{r['id']}/decision", json={"approve": True})
+    summary = client.get(f"/api/incidents/{r['id']}").json()["state"]["execution_summary"]
+    assert summary["mode"] == "live target" and summary["target"]["before"]["status"] == 503
+    assert summary["target"]["after"]["status"] == 200  # clear_disk really deleted the files
+
+
+def test_hybrid_search_finds_a_runbook_the_keywords_miss_and_falls_back():
+    from triage_agent.retrieval import BM25, Doc, Hybrid
+
+    docs = [Doc("tls", "TLS certificate expired", "rotate the certificate"), Doc("oom", "OOMKilled", "raise the memory limit")]
+    vectors = {"tls": [1.0, 0.0], "oom": [0.0, 1.0]}
+    h = Hybrid(BM25(docs), vectors, embed=lambda q: [1.0, 0.1])
+    assert BM25(docs).search("padlock warning in the browser") == []
+    assert [d.id for d, _ in h.search("padlock warning in the browser")] == ["tls"] and h.last_mode == "hybrid"
+
+    def down(q):
+        raise RuntimeError("embedding API is down")
+
+    h = Hybrid(BM25(docs), vectors, embed=down)
+    assert [d.id for d, _ in h.search("memory limit")] == ["oom"] and h.last_mode == "keyword"
+
+
+def test_a_teams_own_runbook_is_searched_and_can_be_cited(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    r = client.post("/api/incidents", json={
+        "input": "2026-01-01T00:00:00Z service=ledger level=error msg=\"connection pool exhausted (9/9)\"",
+        "runbooks": [{"title": "Ledger connection pool exhausted", "text": "For ledger connection pool exhausted errors: "
+                      "restart the ledger service, then page the payments team. password=hunter2hunter2"}]}).json()
+    st = client.get(f"/api/incidents/{r['id']}").json()["state"]
+    assert st["custom_runbooks"] == ["custom:ledger-connection-pool-exhausted"]
+    assert "custom:ledger-connection-pool-exhausted" in [d["id"] for d in st["documents"]]
+    assert "hunter2hunter2" not in str(st["documents"])  # secrets in a pasted runbook are redacted too

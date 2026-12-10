@@ -31,13 +31,14 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from .agents import FIX_PROPOSER, LOG_ANALYST, MAX_TOOL_STEPS, RETRIEVER, ROUTER, SPECIALISTS, VERIFIER, Agent
+from .agents import FIX_PROPOSER, LOG_ANALYST, MAX_PROBES, MAX_TOOL_STEPS, RETRIEVER, ROUTER, SPECIALISTS, VERIFIER, Agent
 from .digest import build_digest
 from .digest import render as render_digest
 from .llm import LLM, BudgetExceeded, LLMError
 from .policy import check_proposal
 from .redact import redact
-from .retrieval import BM25, Doc, load_runbooks
+from .retrieval import BM25, Doc, load_runbooks, runbook_index
+from .sandbox import fault_by_id, known_fault
 from .store import Store
 
 MAX_INPUT_CHARS = 20_000
@@ -85,6 +86,8 @@ class RunContext:
                                        _tl=threading.local(), _lock=threading.Lock())
         self.deadline = time.monotonic() + orch.deadline_s
         self.max_calls = orch.max_calls
+        self.target = None      # a live service the analyst may inspect (read-only) during this run
+        self.runbooks = orch.runbooks
 
     def trace(self, agent: str, kind: str, **payload: Any) -> None:
         self.store.add_event(self.iid, agent, kind, payload)
@@ -94,7 +97,8 @@ class Orchestrator:
     def __init__(self, llm: LLM, store: Store, runbooks: list[Doc] | None = None,
                  max_calls: int = MAX_MODEL_CALLS, deadline_s: float = DEADLINE_S):
         self.llm, self.store = llm, store
-        self.runbooks = BM25(runbooks if runbooks is not None else load_runbooks())
+        self.runbook_docs = runbooks if runbooks is not None else load_runbooks()
+        self.runbooks = runbook_index(self.runbook_docs)
         self.max_calls, self.deadline_s = max_calls, deadline_s
 
     # ---------- entry points ----------
@@ -112,11 +116,27 @@ class Orchestrator:
                              {"chars": len(clean), "redactions": counts, "fingerprint": fp})
         return iid, False
 
-    def run(self, iid: str, chaos: bool = False) -> dict[str, Any]:
+    def run(self, iid: str, chaos: bool = False, target_scenario: str | None = None,
+            extra_runbooks: list[dict[str, str]] | None = None) -> dict[str, Any]:
         inc = self.store.get_incident(iid)
         assert inc is not None
         ctx = RunContext(self, iid, chaos)
         state: dict[str, Any] = {"raw_input": inc["raw_input"], "results": {}, "chaos": chaos}
+        if extra_runbooks:  # the team's own runbooks, sent with this request: searched next to the built-in ones
+            docs = [Doc(id=f"custom:{re.sub(r'[^a-z0-9]+', '-', r['title'].lower()).strip('-')[:40] or i}",
+                        title=redact(r["title"])[0], text=redact(r["text"])[0]) for i, r in enumerate(extra_runbooks)]
+            ctx.runbooks = BM25(self.runbook_docs + docs)
+            state["custom_runbooks"] = [d.id for d in docs]
+            ctx.trace("orchestrator", "custom_runbooks", ids=state["custom_runbooks"])
+        fault = fault_by_id(target_scenario) if target_scenario else known_fault(lambda t: fingerprint(redact(t)[0]), inc["raw_input"])
+        if fault and os.getenv("LIVE_TARGET", "1") != "0":
+            state["target_scenario"] = fault["scenario"]
+            try:
+                from .target import LiveTarget
+
+                ctx.target = LiveTarget(fault)
+            except Exception:  # no socket or temp dir here: the analyst simply has no tools
+                ctx.target = None
         state["digest"] = build_digest(inc["raw_input"])
         state["digest_text"] = render_digest(state["digest"])
         ctx.trace("orchestrator", "digest", **state["digest"])
@@ -129,6 +149,10 @@ class Orchestrator:
             status = "failed"
             state["error"] = str(e)
             ctx.trace("orchestrator", "failed", error=str(e))
+        finally:
+            if ctx.target:
+                ctx.target.close()
+        state.pop("probe_tools", None)
         state["model_calls"] = [dataclasses.asdict(c) for c in ctx.llm.calls]
         state["usage"] = usage_summary(ctx.llm.calls)
         if ctx.chaos:
@@ -145,7 +169,7 @@ class Orchestrator:
         # If the router decides on a shallower plan, the analysis is still needed (it always runs).
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_plan = pool.submit(self._call, ctx, ROUTER, state)
-            f_analysis = pool.submit(self._call, ctx, LOG_ANALYST, state)
+            f_analysis = pool.submit(self._analyse, ctx, state)
             plan, analysis = f_plan.result(), f_analysis.result()
         state.pop("specialist_menu")
         chosen = [s for s in plan["specialists"] if s in SPECIALISTS]
@@ -158,7 +182,8 @@ class Orchestrator:
         state["plan"] = {**plan, "specialists": chosen}
         ctx.trace("orchestrator", "plan", specialists=chosen, incident_kind=plan["incident_kind"], reason=plan["reason"])
 
-        state["results"][LOG_ANALYST.name] = self._ground_evidence(ctx, analysis, state["raw_input"])
+        observed = "\n".join(o["output"] for o in state.get("probe_observations", []))
+        state["results"][LOG_ANALYST.name] = self._ground_evidence(ctx, analysis, state["raw_input"] + "\n" + observed)
 
         if RETRIEVER.name in chosen:
             self._retrieve(ctx, state)
@@ -166,6 +191,27 @@ class Orchestrator:
             ctx.trace("orchestrator", "closed", note="router judged no remediation needed")
             return "closed"
         return self._propose_verify(ctx, state)
+
+    def _analyse(self, ctx: RunContext, state: dict[str, Any]) -> dict[str, Any]:
+        """Log analyst, with one optional round of read-only checks on the live service."""
+        if not ctx.target:
+            return self._call(ctx, LOG_ANALYST, state)
+        from .target import OBSERVE_TOOLS
+
+        state["probe_tools"] = OBSERVE_TOOLS
+        state["probe_observations"] = []
+        first = self._call(ctx, LOG_ANALYST, state)
+        wanted = list(dict.fromkeys(first.get("probes") or []))[:MAX_PROBES]
+        if not wanted:
+            return first
+        for tool in wanted:
+            try:
+                out = ctx.target.observe(tool)
+            except Exception as e:  # a failed check is an observation too
+                out = f"check failed: {e}"
+            state["probe_observations"].append({"tool": tool, "output": out[:1500]})
+            ctx.trace(LOG_ANALYST.name, "tool_call", tool=tool, output=out[:600], note="read-only GET on the live service")
+        return {**self._call(ctx, LOG_ANALYST, state), "probes": wanted}
 
     def _retrieve(self, ctx: RunContext, state: dict[str, Any]) -> None:
         state["tool_observations"] = []
@@ -178,11 +224,12 @@ class Orchestrator:
                 selected = step.get("selected") or []
                 break
             q = (step.get("query") or "").strip() or state["results"][LOG_ANALYST.name]["error_type"]
-            index = self.runbooks if step["action"] == "search_runbooks" else memory
+            index = ctx.runbooks if step["action"] == "search_runbooks" else memory
             hits = index.search(q, k=3)
             for d, _ in hits:
                 seen[d.id] = {"id": d.id, "title": d.title, "text": d.text}
-            obs = {"tool": step["action"], "query": q, "results": [{"id": d.id, "title": d.title, "score": s} for d, s in hits]}
+            obs = {"tool": step["action"], "query": q, "mode": getattr(index, "last_mode", "keyword"),
+                   "results": [{"id": d.id, "title": d.title, "score": s} for d, s in hits]}
             state["tool_observations"].append(obs)
             ctx.trace("runbook_retriever", "tool_call", **obs)
         invented = [i for i in selected if i not in seen]
