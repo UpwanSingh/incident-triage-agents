@@ -111,12 +111,12 @@ PORT=8765 uv run triage-agent
 
 Open http://localhost:8765, pick a scenario, press **Triage incident**.
 
-Providers are a fallback chain set by `LLM_PROVIDERS`, for example `gemini,gemini_backup,pollinations` (the live site's chain):
+Providers are a fallback chain set by `LLM_PROVIDERS`, for example `gemini,pollinations` (the live site's chain; `gemini` adds `gemini_backup` behind itself automatically):
 
 | Provider | Key | Notes |
 |---|---|---|
 | `gemini` | `GEMINI_API_KEY` | free tier from Google AI Studio |
-| `gemini_backup` | `GEMINI_API_KEY` | a second Gemini model (`GEMINI_BACKUP_MODEL`, default `gemini-3.5-flash`); free-tier quotas are per model |
+| `gemini_backup` | `GEMINI_API_KEY` | a second Gemini model (`GEMINI_BACKUP_MODEL`, default `gemini-3.5-flash`, `none` to disable); free-tier quotas are per model, and it is added after `gemini` automatically |
 | `anthropic` | `ANTHROPIC_API_KEY` | |
 | `pollinations` | none | free keyless endpoint, about 1 reply per 45 s per IP; the client paces itself |
 | `openai_compat` | `OPENAI_COMPAT_*` | any OpenAI-style endpoint |

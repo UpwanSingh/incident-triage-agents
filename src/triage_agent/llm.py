@@ -354,8 +354,13 @@ def _one(kind: str) -> Provider:
 def providers_from_env() -> list[Provider]:
     """LLM_PROVIDERS is a comma-separated fallback chain, e.g. "gemini,pollinations"."""
     spec = os.environ.get("LLM_PROVIDERS") or os.environ.get("LLM_PROVIDER") or "mock"
+    kinds = [k.strip().lower() for k in spec.split(",")]
+    # Free-tier quotas are per model, so "gemini" brings a second Gemini model right behind it
+    # unless the chain already names gemini_backup or GEMINI_BACKUP_MODEL=none.
+    if "gemini" in kinds and "gemini_backup" not in kinds and os.environ.get("GEMINI_BACKUP_MODEL", "").lower() != "none":
+        kinds.insert(kinds.index("gemini") + 1, "gemini_backup")
     providers = []
-    for k in spec.split(","):
+    for k in kinds:
         if not k.strip():
             continue
         try:

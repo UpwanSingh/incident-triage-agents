@@ -135,3 +135,13 @@ def test_exhausted_daily_quota_falls_through_immediately():
     llm = LLM([Exhausted(), MockProvider(MOCK_HANDLERS)], sleep=slept.append)
     out = llm.complete_json("s", "<task>router</task>\nIncident input:\n<input>\ntoo many connections\n</input>")
     assert out["specialists"] and Exhausted.calls == 1 and not slept
+
+
+def test_gemini_brings_a_backup_model(monkeypatch):
+    from triage_agent.llm import providers_from_env
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("LLM_PROVIDERS", "gemini,pollinations")
+    assert [p.name for p in providers_from_env()] == ["gemini", "gemini-backup", "pollinations"]
+    monkeypatch.setenv("GEMINI_BACKUP_MODEL", "none")
+    assert [p.name for p in providers_from_env()] == ["gemini", "pollinations"]
