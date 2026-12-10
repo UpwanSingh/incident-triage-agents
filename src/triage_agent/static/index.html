@@ -128,7 +128,7 @@
 <script>
 const STAGES = [
   ['router','Router'], ['log_analyst','Log analyst'], ['runbook_retriever','Runbook retriever'],
-  ['fix_proposer','Fix proposer'], ['policy','Policy engine'], ['verifier','Verifier'], ['human','Human gate'], ['executor','Dry-run executor'], ['check','Verified fix']
+  ['fix_proposer','Fix proposer'], ['policy','Policy engine'], ['verifier','Verifier'], ['human','Human gate'], ['executor','Dry run'], ['check','Verified']
 ];
 let current = null, timer = null;
 const $ = id => document.getElementById(id);
@@ -385,7 +385,7 @@ async function loadMetrics() {
   const m = await api('/api/metrics'), k = m.events_by_kind || {}, s = m.incidents_by_status || {};
   const total = Object.values(s).reduce((a,b)=>a+b,0);
   $('metrics').innerHTML = [
-    ['Incidents', total], ['Awaiting / approved', `${s.awaiting_approval||0} / ${s.approved||0}`],
+    ['Incidents', total], ['Awaiting / approved / resolved', `${s.awaiting_approval||0} / ${(s.approved||0)+(s.resolved||0)+(s.reopened||0)} / ${s.resolved||0}`],
     ['Guardrail hits', k.guardrail||0], ['Retries / fallbacks', `${k.retry||0} / ${k.fallback||0}`],
     ['Plan revisions', k.revise||0], ['Escalated', s.escalated||0],
     ['Avg agent call', `${m.agent_call_latency_ms.avg} ms`], ['Pipeline p50', `${m.pipeline_seconds.p50} s`],
