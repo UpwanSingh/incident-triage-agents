@@ -302,9 +302,25 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
                     except Exception:  # no socket or temp dir on this host: fall back to the sandbox
                         target = None
                 try:
-                    before = target.probe() if target else None
+                    series = []
+
+                    def watch(phase: str, n: int) -> dict:
+                        """Probe the service's health n times; the page draws these as the health chart."""
+                        h = {}
+                        for _ in range(n):
+                            h = target.probe()
+                            series.append({"phase": phase, "status": h["status"], "failed": int(h["failed_requests"].split("/")[0])})
+                            time.sleep(0.05)
+                        return h
+
+                    before = watch("before", 4) if target else None
                     run = execute(state["proposal"], target or Sandbox(fault, d.simulate_failure))
-                    live = {"before": before, "after": target.probe(), "requests": target.requests[-40:]} if target else None
+                    live = None
+                    if target:  # keep watching after the last step: a fix has to hold, not just pass once
+                        after = watch("after", 6)
+                        held = all(p["status"] == 200 for p in series if p["phase"] == "after")
+                        live = {"before": before, "after": after, "series": series, "held": held,
+                                "service": target.service.name, "requests": target.requests[-40:]}
                 finally:
                     if target:
                         target.close()

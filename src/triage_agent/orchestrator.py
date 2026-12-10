@@ -35,6 +35,7 @@ from .agents import FIX_PROPOSER, LOG_ANALYST, MAX_PROBES, MAX_TOOL_STEPS, RETRI
 from .digest import build_digest
 from .digest import render as render_digest
 from .llm import LLM, BudgetExceeded, LLMError
+from .notify import notify_slack
 from .policy import check_proposal
 from .redact import redact
 from .retrieval import BM25, Doc, load_runbooks, runbook_index
@@ -159,7 +160,10 @@ class Orchestrator:
             state["chaos_injected"] = ctx.chaos.injected
         ctx.trace("orchestrator", "usage", **state["usage"])
         self.store.update_incident(iid, status=status, state=state)
-        return self.store.get_incident(iid)  # type: ignore[return-value]
+        inc = self.store.get_incident(iid)
+        if notify_slack(inc):  # type: ignore[arg-type]
+            ctx.trace("orchestrator", "notified", channel="slack", note="incident card posted; approval stays on the page")
+        return inc  # type: ignore[return-value]
 
     # ---------- pipeline ----------
 

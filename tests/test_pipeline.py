@@ -544,3 +544,42 @@ def test_a_teams_own_runbook_is_searched_and_can_be_cited(make):
     assert st["custom_runbooks"] == ["custom:ledger-connection-pool-exhausted"]
     assert "custom:ledger-connection-pool-exhausted" in [d["id"] for d in st["documents"]]
     assert "hunter2hunter2" not in str(st["documents"])  # secrets in a pasted runbook are redacted too
+
+
+def test_slack_card_is_posted_when_a_plan_waits_and_never_breaks_the_run(make, monkeypatch):
+    import httpx
+
+    sent = []
+
+    class Resp:
+        status_code = 200
+
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T/B/x")
+    monkeypatch.setenv("PUBLIC_URL", "https://triage.example")
+    monkeypatch.setattr(httpx, "post", lambda url, json, timeout: sent.append((url, json)) or Resp())
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = _plan(client)
+    card = sent[0][1]
+    assert "waiting for approval" in card["text"] and f"https://triage.example/?incident={iid}" in str(card)
+    assert "approve" not in str([b for b in card["blocks"] if b["type"] == "actions"]).lower().replace("review and approve", "")
+    assert any(e["kind"] == "notified" for e in client.get(f"/api/incidents/{iid}").json()["events"])
+
+    def boom(*a, **k):
+        raise httpx.ConnectError("slack is down")
+
+    monkeypatch.setattr(httpx, "post", boom)
+    orch.store.find_recent_by_fingerprint = lambda *a: None
+    assert client.get(f"/api/incidents/{_plan(client)}").json()["status"] == "awaiting_approval"
+
+
+def test_health_is_watched_before_and_after_the_plan(make):
+    import json as _json
+    from triage_agent.main import SAMPLES
+
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = _plan(client, _json.loads(SAMPLES.read_text())[0]["input"])
+    client.post(f"/api/incidents/{iid}/decision", json={"approve": True})
+    t = client.get(f"/api/incidents/{iid}").json()["state"]["execution_summary"]["target"]
+    assert [p["status"] for p in t["series"]] == [503] * 4 + [200] * 6 and t["held"] is True

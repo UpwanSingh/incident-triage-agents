@@ -12,7 +12,7 @@ import hashlib
 from typing import Any
 
 EVENT_KINDS = {"guardrail", "retry", "fallback", "invalid_output", "revise", "gate", "escalated", "closed",
-               "decision", "dry_run", "verification_pending", "verified", "rolled_back", "deduplicated", "failed", "armed"}
+               "decision", "dry_run", "verification_pending", "verified", "rolled_back", "notified", "custom_runbooks", "deduplicated", "failed", "armed"}
 
 
 def _id(*parts: Any, n: int = 16) -> str:

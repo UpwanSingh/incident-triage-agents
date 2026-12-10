@@ -1,4 +1,8 @@
-import pytest
+import os
+
+os.environ["EMBEDDINGS"] = "0"  # tests never call the embedding API; hybrid search is tested with a fake embedder
+
+import pytest  # noqa: E402
 
 from triage_agent.agents.mock_rules import MOCK_HANDLERS
 from triage_agent.llm import LLM, MockProvider
