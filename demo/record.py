@@ -9,6 +9,7 @@ sped up 4x, and the video fades in and out.
 from __future__ import annotations
 
 import base64
+import os
 import json
 import re
 import subprocess
@@ -24,6 +25,7 @@ OUT.mkdir(exist_ok=True)
 VOICE, RATE = "Daniel", "188"
 TITLE = (Path(__file__).parent / "title.html").resolve().as_uri()
 FAST = 4.0
+THREADS = os.environ.get("ENCODE_THREADS", "2")  # keep the encode gentle on a laptop
 
 OVERLAY_JS = r"""
 (() => {
@@ -158,6 +160,8 @@ def main() -> None:
                     break
                 page.wait_for_timeout(500)
             page.evaluate("window.__fast(false)")
+            if status in ("failed", "timeout", "escalated"):
+                raise SystemExit(f"run ended {status}: not worth recording (check the model quota), stopping before the encode")
             b = now()
             if b - a > 2:
                 fast.append((a, b))
@@ -218,9 +222,19 @@ def main() -> None:
               "This incident cost about a third of a cent at paid Gemini prices, and nothing on the free tier.", show_timeline, min_s=4)
         zoom(None)
         page.wait_for_timeout(700)
-        scene("Below, the on call engineer gets the diagnosis with verbatim evidence, the runbooks the retriever chose, "
-              "and a remediation plan with rollback steps, citations, and the verifier's verdict.",
-              lambda: smooth_scroll(900), min_s=4)
+
+        def show_evidence():
+            scroll_to("#evidence")
+            zoom("#evidence", 1.3)
+
+        scene("Before any model runs, plain code builds an evidence package: error counts by service, the first error, "
+              "and the deploy that came just before it. Research shows a good evidence package beats elaborate agent pipelines, "
+              "and code cannot hallucinate it.", show_evidence, min_s=4)
+        zoom(None)
+        page.wait_for_timeout(700)
+        scene("Below, the engineer gets the diagnosis with verbatim evidence, the runbooks the retriever chose, "
+              "and a plan with rollback steps, citations, and success criteria that say how to confirm the fix worked.",
+              lambda: smooth_scroll(1400), min_s=4)
         page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'})")
         page.wait_for_timeout(1000)
 
@@ -235,7 +249,21 @@ def main() -> None:
 
         chapter("03", "A human makes the call")
         scene("Nothing has run yet. The engineer approves with a note. Commands are rendered from fixed templates, "
-              "never from model text, and run as a dry run. The decision is saved to memory, and a postmortem is drafted.", approve, min_s=5)
+              "never from model text, and run as a dry run.", approve, min_s=4)
+
+        def confirm():
+            scroll_to(".checkbox")
+            zoom(".checkbox", 1.25)
+            page.wait_for_timeout(2500)
+            if page.locator("#vnote").count():
+                page.locator("#vnote").fill("No connection errors for 10 minutes.")
+                page.wait_for_timeout(500)
+                page.get_by_role("button", name="Checks passed").click()
+
+        scene("And the agents never declare victory. Each step comes with a verification command, and the incident only closes "
+              "when a human confirms the checks passed. A fix that does not hold reopens it, and memory remembers that.", confirm, min_s=5)
+        zoom(None)
+        page.wait_for_timeout(800)
         smooth_scroll(0)
         page.wait_for_timeout(900)
 
@@ -279,23 +307,20 @@ def main() -> None:
 
         # 8. trace
         def open_trace():
-            page.locator("details summary").first.click()
-            page.wait_for_timeout(500)
-            heads = page.locator(".ev .head")
-            for i in range(min(4, heads.count())):
-                heads.nth(i).click()
-            page.evaluate("document.querySelector('details')?.scrollIntoView({behavior:'smooth'})")
+            page.evaluate("""() => { const d = document.querySelector('details'); if (!d) return;
+                d.open = true; [...d.querySelectorAll('.ev')].slice(0, 4).forEach(e => e.classList.add('open'));
+                d.scrollIntoView({behavior: 'smooth'}); }""")
 
         scene("And every step is traced: outputs, tool calls, latency, retries, fallbacks and guardrail hits, "
               "so you can replay exactly what each agent saw and returned.", open_trace, min_s=5)
         smooth_scroll(0)
 
         # 9. wrap up
-        page.goto(title_url(k="Built to fail safely", h="8 of 8 scenarios pass",
+        page.goto(title_url(k="Built to fail safely", h="28 of 28 eval runs pass",
                             p1="Retries · retry hints · provider fallback · JSON repair · schema validation · evidence grounding",
-                            p2="Budgets and deadlines · dedupe · redaction · rate limiting · chaos mode · 28 tests",
+                            p2="Evidence package · verified fixes · OpenTelemetry export · chaos mode · 38 tests · CI",
                             t="incident-triage-agents.vercel.app  ·  github.com/UpwanSingh/incident-triage-agents"))
-        scene("Twenty eight offline tests inject these failures, and the eval passes all eight labelled scenarios against the real model. "
+        scene("Thirty eight offline tests inject these failures. On the real model, fourteen labelled scenarios, including a red herring and a cascading failure, passed twenty eight out of twenty eight runs. "
               "Try it live, with the link below.")
 
         page.goto(title_url(k="Incident Triage Agents", h="Diagnose. Retrieve. Propose. Verify.", p1="And a human makes the call.",
@@ -307,8 +332,18 @@ def main() -> None:
         ctx.close()
         browser.close()
 
+    # save everything the edit needs first, so an interrupted encode can be resumed with --assemble
+    json.dump({"cues": [(t, str(a)) for t, a in cues], "fast": fast, "end": end_t, "t0_wall": t0_wall,
+               "frames": [(ts, str(fp)) for ts, fp in frames]}, open(OUT / "session.json", "w"))
     video_path = frames_to_video(frames, t0_wall, end_t)
     assemble(video_path, cues, fast, end_t)
+
+
+def resume() -> None:
+    d = json.load(open(OUT / "session.json"))
+    frames = [(ts, Path(fp)) for ts, fp in d["frames"]]
+    video_path = frames_to_video(frames, d["t0_wall"], d["end"])
+    assemble(video_path, [(t, Path(a)) for t, a in d["cues"]], [tuple(x) for x in d["fast"]], d["end"])
 
 
 def frames_to_video(frames: list[tuple[float, Path]], t0_wall: float, end_t: float) -> Path:
@@ -321,8 +356,8 @@ def frames_to_video(frames: list[tuple[float, Path]], t0_wall: float, end_t: flo
             f.write(f"file '{fp.resolve()}'\nduration {max(nxt - start, 0.001):.4f}\n")
         f.write(f"file '{frames[-1][1].resolve()}'\n")
     master = OUT / "master.mp4"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
-                    "-vf", "scale=3840:2160:flags=lanczos,fps=30", "-c:v", "libx264", "-crf", "12", "-preset", "fast",
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-threads", THREADS, "-f", "concat", "-safe", "0", "-i", str(lst),
+                    "-vf", "scale=3840:2160:flags=lanczos,fps=30", "-c:v", "libx264", "-x264-params", f"threads={THREADS}", "-crf", "12", "-preset", "fast",
                     "-pix_fmt", "yuv420p", str(master)], check=True)
     return master
 
@@ -336,7 +371,7 @@ def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float
         ms = int(start * 1000)
         filters.append(f"[{i}:a]aresample=48000,adelay={ms}|{ms}[a{i}]")
     mix = "".join(f"[a{i}]" for i in range(len(cues))) + f"amix=inputs={len(cues)}:normalize=0,apad=whole_dur={end_t:.2f}[aout]"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", ";".join(filters + [mix]),
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-threads", THREADS, *inputs, "-filter_complex", ";".join(filters + [mix]),
                     "-map", "[aout]", "-ac", "2", str(narr)], check=True)
 
     # 2. segments: normal speed, or silent and FAST x for model waits
@@ -363,13 +398,15 @@ def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float
     fc.append(f"[cv]fps=30,fade=t=in:st=0:d=0.8,fade=t=out:st={total - 1.0:.2f}:d=1.0[fv]")
     fc.append(f"[ca]afade=t=in:st=0:d=0.4,afade=t=out:st={total - 1.0:.2f}:d=1.0,loudnorm=I=-16:TP=-1.5[fa]")
     final = Path(__file__).parent / "demo.mp4"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-i", str(narr),
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-threads", THREADS, "-i", str(video), "-i", str(narr),
                     "-filter_complex", ";".join(fc), "-map", "[fv]", "-map", "[fa]",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-tune", "stillimage", "-maxrate", "60M", "-bufsize", "120M",
+                    "-c:v", "libx264", "-x264-params", f"threads={THREADS}", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-tune", "stillimage", "-maxrate", "60M", "-bufsize", "120M",
                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(final)], check=True)
     json.dump({"cues": [(s, str(a)) for s, a in cues], "fast": fast, "end": end_t}, open(OUT / "cues.json", "w"))
     print("wrote", final, f"{total:.1f}s")
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    resume() if "--assemble" in sys.argv else main()
