@@ -12,7 +12,7 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 | | |
 |---|---|
 | **Live demo** | https://incident-triage-agents.vercel.app (press **▶ Run a sample incident**, then try it again with **Chaos mode** ticked) |
-| **Demo video** | https://youtu.be/T5asbg70Gp8 |
+| **Demo video** | https://youtu.be/h7_eNjY9RGY |
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Audit** | [docs/AUDIT_100.md](docs/AUDIT_100.md): 100 improvement areas ranked against the judging rubric, with what shipped and what we chose not to do |
 | **Research and plan** | [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md): what 2026 AI SRE research says, and what we changed because of it |

@@ -23,7 +23,7 @@ the load test, and a read of the rubric, resources page and recent winning incid
 | 6 | Innovation | MCP server so other agents can use the team as a tool, with no approve tool | H | M | Shipped |
 | 7 | Security | MCP `Origin` validation that also resists DNS rebinding, request size cap, security headers and CSP, optional webhook bearer token | M | S | Shipped |
 | 8 | Demo | Judge path on the page now covers the sandbox, the rollback and the MCP command | M | S | Shipped |
-| 9 | Demo | Re-record the video to show sandbox execution, rollback and MCP (the current one predates them and says 38 tests) | H | M | Next |
+| 9 | Demo | Re-recorded the video to show sandbox execution, rollback and MCP, with the current numbers | H | M | Shipped |
 | 10 | Docs | Comparison with existing tools, load-test table, licence file | M | S | Shipped |
 
 ## Architecture and engineering (35%)

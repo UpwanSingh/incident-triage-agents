@@ -314,7 +314,7 @@ function renderDetail(inc) {
   if (s.execution) {
     const sum = s.execution_summary || {ok: true, mode: 'dry run'};
     const mark = x => x.status === 'applied' ? '✓' : x.status === 'failed' ? '✗' : x.status === 'rolled_back' ? '↩' : x.status === 'skipped' ? '·' : '!';
-    h += `<div class="card" style="margin-top:12px;border-color:${sum.ok ? 'var(--good)' : 'var(--bad)'}"><h3>Execution <span class="badge">${esc(sum.mode)}</span> <span class="muted small">commands rendered from catalog templates, not model text · each step is checked · a failure rolls back earlier steps</span></h3>
+    h += `<div class="card" id="exec" style="margin-top:12px;border-color:${sum.ok ? 'var(--good)' : 'var(--bad)'}"><h3>Execution <span class="badge">${esc(sum.mode)}</span> <span class="muted small">commands rendered from catalog templates, not model text · each step is checked · a failure rolls back earlier steps</span></h3>
       <pre>${s.execution.map(x => `${mark(x)} $ ${esc(x.command)}    # ${esc(x.risk)} risk, ${esc(x.status)}` +
         (x.output ? `\n    ${esc(x.output)}` : '') + (x.error ? `\n    error: ${esc(x.error)}` : '') +
         (x.check ? `\n    check: ${x.check.passed ? 'passed' : 'FAILED'} · ${esc(x.check.output)}` : '') +
