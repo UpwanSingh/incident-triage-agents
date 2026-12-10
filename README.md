@@ -5,7 +5,22 @@
 **Paste an alert. Five agents diagnose it, find the right runbook, draft a fix, argue about whether it is safe,
 and stop for a human before anything runs.**
 
-Small dev teams get paged at 3 AM with a wall of logs and no SRE on staff. This system does the first
+**3:07 AM. Checkout is down, the pager is going, and nobody on the team is an SRE.** Forty seconds later the
+on-call engineer has a diagnosis with the exact log lines, the team's own runbook, and a reviewed plan. They click
+Approve. The plan runs step by step, each step is checked, and the service's health check goes from 503 to 200.
+If a step had failed, the earlier ones would have been rolled back.
+
+### Why it is different
+
+| | Typical AI incident agent | Incident Triage Agents |
+|---|---|---|
+| Does the fix work? | The model says so | The plan runs against a real broken service; its health check goes from **503 to 200**, or it does not |
+| A step fails halfway | Left half-applied | Executor stops and **rolls back** earlier steps in reverse order |
+| Who can run things | The agent, on its own | Nobody without a **human approval**; over **MCP** other agents get no approve tool |
+| Evidence | Model's summary | Verbatim log lines, checked by code; invented lines are removed |
+| Proof | A demo that worked once | **56 of 56** real-model eval runs, 49 offline tests, chaos mode you can trigger live |
+
+Small dev teams get paged with a wall of logs and no SRE on staff. This system does the first
 15 minutes of incident response: read the logs, work out what broke, look up how the team fixed it last time,
 and hand the on-call engineer a reviewed, policy-checked plan with rollback steps, ready to approve.
 
@@ -21,7 +36,7 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
 
 ![A real Gemini run with Chaos mode on: three injected faults recovered, the agent timeline with tokens and cost, the diagnosis and the plan waiting for approval](docs/screenshot.png)
 
-![After approval on a real Gemini run: each step applied in the sandbox simulation and checked, and the sandbox reporting that the original error stopped](docs/screenshot-sandbox.png)
+![After approval: each step applied to the live target over HTTP and checked, and the target's real health check going from 503 down to 200 up](docs/screenshot-live-target.png)
 
 ## At a glance
 
@@ -43,19 +58,37 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
 - **A tool for other agents (MCP).** The triage team is also a Model Context Protocol server at `/mcp`, so Claude,
   Cursor or an on-call bot can hand it an alert and get back a diagnosis and a policy-checked plan. There is no
   approve tool: an agent calling agents still cannot get past the human.
-- **Plans actually run, in a sandbox.** After approval the executor applies each step to a simulated environment,
-  checks it, and if a step fails it stops and rolls back the earlier steps in reverse order. For the sample
-  incidents the sandbox knows the real fault, so it tells you whether the original error cleared: the wrong fix
-  does not clear it. You can make a step fail on purpose from the approval card.
+- **Plans actually run, against a real broken service.** For the sample incidents, approval starts a small live
+  target: a real HTTP service with a real database connection limit, real files under a disk quota, a real config
+  file, a certificate expiry and a slow dependency. It is really broken with the incident's fault (health check
+  503), the executor applies each step through its admin API over HTTP, checks it, and the health check is probed
+  again. The right fix brings it to 200; the wrong fix leaves it down. If a step fails, the executor stops and
+  restores the earlier steps in reverse order. Your own pasted logs have no known fault to reproduce, so they run
+  in a sandbox simulation instead (`LIVE_TARGET=0` forces that everywhere).
 - **Degrades instead of dying.** When a provider reports its quota is spent, a circuit breaker skips it until it is
   back. If every model is out, the run finishes on the deterministic rule engine, clearly labelled, rather than failing.
   Under load the orchestrator scales linearly: 12 concurrent incidents run at 198 per minute with flat p95 latency.
 - **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
   Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
-- **Measured, not claimed.** 46 offline tests, plus a 14-scenario eval against the real model, each run twice:
+- **Measured, not claimed.** 49 offline tests, plus a 14-scenario eval against the real model, each run twice:
   **28 of 28 runs passed, twice** (56 of 56 over four rounds on `gemini-3.5-flash-lite`), 0% hallucinated evidence,
   every plan ran cleanly in the sandbox and cleared the known fault in 20 of 20 cases. About $0.003 per incident.
   A keyword-only baseline passes 9 of 14.
+
+```mermaid
+flowchart LR
+    A[Alert or log] --> B[Code: redact, dedupe,<br/>evidence package]
+    B --> C[5 agents: route, analyse,<br/>retrieve, propose, verify]
+    C --> D[Code: policy engine<br/>overrides the model]
+    D --> E[Human approves]
+    E --> F[Executor: apply, check,<br/>roll back on failure]
+    F --> G[Live target<br/>503 down to 200 up]
+    G --> H[Human confirms]
+    H --> I[(Memory)]
+    I -.-> C
+```
+
+The same flow in detail:
 
 ```mermaid
 flowchart LR
@@ -76,7 +109,7 @@ flowchart LR
     V -->|revise, max 3 rounds| FP
     V -->|approve| H[Human approval gate]
     V -->|still unsafe after 3| ESC[Escalated to human]
-    H -->|approve| EX[Executor in sandbox<br/>check each step, roll back on failure]
+    H -->|approve| EX[Executor<br/>live target or sandbox<br/>check each step, roll back on failure]
     EX --> VC{{Human checks<br/>success criteria}}
     VC -->|passed| RES[Resolved]
     VC -->|did not hold| REO[Reopened]
@@ -96,7 +129,7 @@ flowchart LR
 | Fix proposer | Remediation plan using only the 10 allowlisted actions, with rollbacks and citations | plan |
 | Verifier | Adversarial review of the plan against evidence, runbooks and policy findings | approve / revise |
 
-After approval, the executor renders each action from a fixed template, runs it in a sandbox simulation, checks it,
+After approval, the executor renders each action from a fixed template, runs it (against the live target for sample incidents, a sandbox simulation otherwise), checks it,
 rolls back earlier steps if one fails, and drafts a postmortem, and the
 decision (with the engineer's note) goes into memory for the next incident.
 
@@ -170,7 +203,7 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 46 tests, offline, about 1 s
+uv run pytest                                   # 49 tests, offline, about 1 s
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 20   # 14 scenarios x 2, real model
 ```
 
@@ -275,10 +308,10 @@ Interactive docs at `/docs`.
 
 ## Limits
 
-- Execution runs in a sandbox simulation (`sandbox.py`), not on real infrastructure. It exercises the real executor:
-  ordering, per-step checks and rollback. For the labelled sample incidents the fault is known, so the sandbox also
-  reports whether the symptom cleared; for free-form input it cannot, and says so. A real runner implements the same
-  three-method `Runner` interface.
+- The live target (`target.py`) is a real service with real resources and real HTTP calls, but it is a small
+  stand-in that lives for one execution, not your production cluster. Free-form input runs in the sandbox
+  simulation (`sandbox.py`), which cannot tell whether the symptom cleared, and says so. A Kubernetes or PagerDuty
+  runner implements the same three-method `Runner` interface.
 - The runbooks and scenarios are synthetic examples written for this project.
 - The free deployment uses SQLite on ephemeral disk, so memory resets when the instance restarts.
 

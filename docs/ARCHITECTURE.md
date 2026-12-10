@@ -23,7 +23,7 @@ flowchart LR
     V -->|revise, max 3 rounds| FP
     V -->|approve| H[Human approval gate]
     V -->|still unsafe after 3| ESC[Escalated to human]
-    H -->|approve| EX[Executor in sandbox<br/>check each step, roll back on failure]
+    H -->|approve| EX[Executor<br/>live target or sandbox<br/>check each step, roll back on failure]
     EX --> VC{{Human checks<br/>success criteria}}
     VC -->|passed| RES[Resolved]
     VC -->|did not hold| REO[Reopened]
@@ -49,6 +49,7 @@ whole run: prompts sizes, outputs, tool calls, retries, provider fallbacks, guar
 | `digest.py` | Evidence package: deterministic counts and extracts from the input, shown to the analyst and in the UI. |
 | `otel.py` | Exports a run as OpenTelemetry spans (OTLP/JSON, GenAI semantic conventions); prompts and log text are not exported. |
 | `executor.py` | Renders approved actions from fixed templates and applies them through a `Runner`: check after each step, stop at the first failure, undo earlier steps newest-first (irreversible steps are flagged for a human). Drafts the postmortem. |
+| `target.py` | The `Runner` used for sample incidents: a real HTTP service on a local port with a real SQLite connection limit, files under a disk quota, a config file, a certificate expiry, a slow dependency and a worker queue. It is broken with the incident's fault, driven through its admin API over HTTP, and its `/health` is probed before and after. Falls back to the sandbox if it cannot start. |
 | `sandbox.py` | The default `Runner`: a deterministic in-memory model of deployments, certificates, disks, volumes, flags, pages and tickets. Knows the real fault of the labelled sample incidents, so it can say whether the symptom cleared. |
 | `store.py` | SQLite: incidents, trace events, memory and metrics. |
 | `mcp.py` | MCP server (stateless Streamable HTTP, JSON-RPC, no SDK dependency). Exposes triage, runbook search, incident lookup and the action catalog; deliberately no approve or execute tool. |

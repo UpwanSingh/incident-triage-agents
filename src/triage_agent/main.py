@@ -20,6 +20,7 @@ from .otel import to_otlp
 from .mcp import MCPServer
 from .executor import execute, postmortem, verification_plan
 from .sandbox import Sandbox, known_fault
+from .target import LiveTarget
 from .redact import redact
 from .llm import LLM, providers_from_env
 from .orchestrator import MAX_INPUT_CHARS, Orchestrator, fingerprint
@@ -260,9 +261,23 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note})
             if d.approve:
                 fault = known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", ""))
-                run = execute(state["proposal"], Sandbox(fault, d.simulate_failure))
+                # A sample incident has a known fault, so it runs against a live target: a real service that is
+                # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
+                target = None
+                if fault and os.getenv("LIVE_TARGET", "1") != "0":
+                    try:
+                        target = LiveTarget(fault, d.simulate_failure)
+                    except Exception:  # no socket or temp dir on this host: fall back to the sandbox
+                        target = None
+                try:
+                    before = target.probe() if target else None
+                    run = execute(state["proposal"], target or Sandbox(fault, d.simulate_failure))
+                    live = {"before": before, "after": target.probe(), "requests": target.requests[-40:]} if target else None
+                finally:
+                    if target:
+                        target.close()
                 state["execution"] = run["steps"]
-                state["execution_summary"] = {k: run[k] for k in ("mode", "ok", "failed_step", "symptom")}
+                state["execution_summary"] = {**{k: run[k] for k in ("mode", "ok", "failed_step", "symptom")}, "target": live}
                 orch.store.add_event(iid, "executor", "dry_run", {"mode": run["mode"], "ok": run["ok"], "steps": run["steps"]})
                 state["verification_plan"] = verification_plan(state["proposal"], state["execution"])
                 if run["ok"]:

@@ -158,3 +158,10 @@ the load test, and a read of the rubric, resources page and recent winning incid
 - For free-form input the fault is unknown, so the sandbox cannot say whether the symptom cleared. The page says so
   and the human decides.
 - The load test measures the orchestrator with a simulated model delay, not a model provider's rate limit.
+
+## Added after the audit
+
+| Area | What | Status |
+|---|---|---|
+| Real-world utility | Live target: sample incidents run against a real HTTP service that is really broken with the incident's fault; health goes from 503 to 200, wrong fixes leave it down, a failed step restores real state | Shipped |
+| Demo clarity | 3 AM hook and "why it is different" table at the top of the README, Devpost text and landing page; one-line overview diagram | Shipped |

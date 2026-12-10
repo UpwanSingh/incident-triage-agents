@@ -370,9 +370,25 @@ def test_sandbox_executes_checks_each_step_and_reports_the_symptom(make):
     iid = _plan(client, sample["input"])
     r = client.post(f"/api/incidents/{iid}/decision", json={"approve": True}).json()
     st = client.get(f"/api/incidents/{iid}").json()["state"]
-    assert r["status"] == "approved" and st["execution_summary"]["mode"] == "sandbox simulation"
+    # a sample incident has a known fault, so it runs against the live target: really down before, really up after
+    summary = st["execution_summary"]
+    assert r["status"] == "approved" and summary["mode"] == "live target"
+    assert summary["target"]["before"]["status"] == 503 and summary["target"]["after"]["status"] == 200
     assert all(s["status"] == "applied" and s["check"]["passed"] for s in st["execution"])
     assert st["verification_plan"]["sandbox"]["symptom"]["cleared"] is True
+
+
+def test_live_target_can_be_switched_off(make, monkeypatch):
+    import json as _json
+    from triage_agent.main import SAMPLES
+
+    monkeypatch.setenv("LIVE_TARGET", "0")
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = _plan(client, _json.loads(SAMPLES.read_text())[0]["input"])
+    client.post(f"/api/incidents/{iid}/decision", json={"approve": True})
+    summary = client.get(f"/api/incidents/{iid}").json()["state"]["execution_summary"]
+    assert summary["mode"] == "sandbox simulation" and summary["target"] is None
 
 
 def test_failed_step_stops_the_plan_and_rolls_back_earlier_steps(make):
@@ -398,3 +414,40 @@ def test_sandbox_wrong_fix_does_not_clear_a_known_fault():
     assert run["ok"] and run["symptom"]["cleared"] is False
     run = execute({"actions": [{"action": "rotate_certificate", "params": {"domain": "a.example.com"}, "rollback": "x"}]}, Sandbox(fault))
     assert run["symptom"]["cleared"] is True
+
+
+def test_live_target_goes_from_down_to_up_and_rolls_back():
+    from triage_agent.executor import execute
+    from triage_agent.target import LiveTarget
+
+    plan = {"actions": [{"action": "scale_replicas", "params": {"service": "checkout-api", "replicas": 4}, "risk": "medium"},
+                        {"action": "page_oncall", "params": {"team": "database"}, "risk": "low"}]}
+    t = LiveTarget({"scenario": "db-pool", "cures": []})
+    try:
+        before = t.probe()
+        assert before["status"] == 503 and "too many connections" in before["error"]
+        run = execute(plan, t)
+        assert run["ok"] and run["mode"] == "live target" and run["symptom"]["cleared"]
+        assert t.probe()["status"] == 200
+    finally:
+        t.close()
+
+    t = LiveTarget({"scenario": "db-pool", "cures": []}, fail_step=2)  # step 2 fails: step 1 must be undone
+    try:
+        run = execute(plan, t)
+        assert not run["ok"] and run["steps"][0]["status"] == "rolled_back" and run["steps"][1]["status"] == "failed"
+        assert t.probe()["status"] == 503  # really back to the broken state
+    finally:
+        t.close()
+
+
+def test_live_target_wrong_fix_does_not_clear_the_fault():
+    from triage_agent.executor import execute
+    from triage_agent.target import LiveTarget
+
+    t = LiveTarget({"scenario": "oom", "cures": []})
+    try:
+        run = execute({"actions": [{"action": "restart_service", "params": {"service": "search-worker"}, "risk": "low"}]}, t)
+        assert run["ok"] and not run["symptom"]["cleared"] and "OOMKilled" in run["symptom"]["detail"]
+    finally:
+        t.close()

@@ -61,7 +61,7 @@ def execute(plan: dict[str, Any], runner) -> dict[str, Any]:
             step["rollback_output"] = runner.undo(a["action"], a.get("params") or {}, token)
             step["status"] = "rolled_back"
     symptom = runner.symptom() if failed_at is None and hasattr(runner, "symptom") else None
-    return {"mode": "sandbox simulation", "ok": failed_at is None, "failed_step": failed_at, "steps": steps,
+    return {"mode": getattr(runner, "mode", "sandbox simulation"), "ok": failed_at is None, "failed_step": failed_at, "steps": steps,
             "symptom": symptom}
 
 

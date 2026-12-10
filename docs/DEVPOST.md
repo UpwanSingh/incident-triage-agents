@@ -15,6 +15,18 @@ Paste an alert: five AI agents diagnose it, find the runbook, draft a policy-che
 - Architecture: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/ARCHITECTURE.md
 
 ## Inspiration
+**3:07 AM. Checkout is down, the pager is going, and nobody on the team is an SRE.** Forty seconds later the on-call engineer has a diagnosis with the exact log lines, the team's own runbook, and a reviewed plan. They click Approve. The plan runs step by step, each step is checked, and the service's health check goes from 503 to 200. If a step had failed, the earlier ones would have been rolled back.
+
+### Why it is different
+
+| | Typical AI incident agent | Incident Triage Agents |
+|---|---|---|
+| Does the fix work? | The model says so | The plan runs against a real broken service; its health check goes from **503 to 200**, or it does not |
+| A step fails halfway | Left half-applied | Executor stops and **rolls back** earlier steps in reverse order |
+| Who can run things | The agent, on its own | Nobody without a **human approval**; over **MCP** other agents get no approve tool |
+| Evidence | Model's summary | Verbatim log lines, checked by code; invented lines are removed |
+| Proof | A demo that worked once | **56 of 56** real-model eval runs, 49 offline tests, chaos mode you can trigger live |
+
 Small dev teams get paged at 3 AM with a wall of logs and no SRE on staff. The first fifteen minutes of an incident are always the same: read the logs, work out what broke, find the runbook, decide what is safe to do. That work is a good fit for agents, but only if they cannot do damage. We wanted an agent system that is useful under pressure and safe by construction.
 
 ## What it does
@@ -26,7 +38,7 @@ You paste an alert, error log or stack trace. The system:
 5. A **fix proposer agent** drafts a plan using only 10 allowlisted actions (rollback, scale, restart, rotate certificate, page on-call...), each with parameters, rationale, rollback and runbook citations.
 6. A deterministic **policy engine** checks the plan: allowed action, parameters present, rollback for risky steps, safe paths, sane replica counts, citations must be retrieved documents, sev1/sev2 must page on-call.
 7. A **verifier agent** reviews the plan against evidence, runbooks and policy findings. Policy overrides the verifier. Rejected plans go back with the critique, up to 3 rounds, then the incident is escalated rather than shown as safe.
-8. A **human** approves or rejects with a note. Approval **runs the plan step by step in a sandbox simulation**, with commands rendered from fixed templates, never from model text. Each step is checked; if one fails the executor stops and rolls back the earlier steps in reverse order. For the sample incidents the sandbox knows the real fault, so it reports whether the original error cleared (the wrong fix does not clear it). A postmortem is drafted. Every plan must state **success criteria**, and each action has a verification command template. The incident stays open until a human confirms the checks passed. A fix that did not hold reopens it, and memory records that. Approvals, rejections and verification results all go into memory, which the retriever searches on future incidents.
+8. A **human** approves or rejects with a note. Approval **runs the plan step by step**, with commands rendered from fixed templates, never from model text. For the sample incidents it runs against a **live target**: a real HTTP service with a real database connection limit, disk quota, config file and certificate, really broken with that incident's fault. Its health check is probed before (503) and after: the right fix brings it to 200, the wrong fix leaves it down. Each step is checked; if one fails the executor stops and rolls back the earlier steps in reverse order. Your own pasted logs run in a sandbox simulation. A postmortem is drafted. Every plan must state **success criteria**, and each action has a verification command template. The incident stays open until a human confirms the checks passed. A fix that did not hold reopens it, and memory records that. Approvals, rejections and verification results all go into memory, which the retriever searches on future incidents.
 
 Every step is written to a trace store. The UI shows the pipeline live, with an agent timeline that gives each call's latency, tokens and estimated cost (about $0.003 per incident at paid Gemini prices). Judges can replay any incident's tool calls, outputs, retries, fallbacks and guardrail hits.
 
@@ -45,10 +57,10 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - Runs export as OpenTelemetry spans (GenAI semantic conventions), and Prometheus Alertmanager webhooks are accepted as input. GitHub Actions runs the suite on every push.
 - Before the final push we reviewed 2026 research on AI SRE agents (Incident-Arena, OpenRCA, Free to Look, ITBench) and changed the design to match: an evidence package, verified fixes and repeat-run evals. The write-up is `docs/IMPROVEMENT_PLAN.md`.
 - A load test pushes 48 incidents through the full pipeline at 1, 4 and 12 at a time: throughput scales linearly to 198 incidents a minute with flat p95 latency and no failures, so the model's rate limit, not the orchestrator, is the bottleneck.
-- The executor talks to a three-method `Runner` interface. The default runner is a deterministic in-memory sandbox, so execution, checks and rollback are reproducible and tested; a Kubernetes or PagerDuty runner would implement the same interface.
+- The executor talks to a three-method `Runner` interface. Two runners ship: a live target (a real service that is broken and repaired over HTTP) for the sample incidents, and a deterministic in-memory sandbox for everything else, so execution, checks and rollback are reproducible and tested; a Kubernetes or PagerDuty runner would implement the same interface.
 - A security review pass added a content security policy and other headers, an MCP origin check that resists DNS rebinding, and an optional webhook token.
 - We audited the entry against the rubric and wrote down 100 improvement areas with what shipped and what we chose not to do (`docs/AUDIT_100.md`).
-- 46 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, quota exhaustion, MCP protocol errors, and a full chaos run. An eval script runs 14 labelled scenarios (including a red herring, a cascade and a config crash loop) against the real model, twice each.
+- 49 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, quota exhaustion, MCP protocol errors, and a full chaos run. An eval script runs 14 labelled scenarios (including a red herring, a cascade and a config crash loop) against the real model, twice each.
 
 ## How it differs from existing tools
 Commercial AIOps and incident platforms mostly summarise and route alerts. Autonomous remediation agents, common in hackathons, diagnose and then act on their own. We sit deliberately between them: evidence is checked by code, plans can only use a fixed catalog rendered from templates, a deterministic policy engine overrides the model verifier, a human approves before and confirms after, the team's decisions and failed fixes become memory, and the failure handling can be triggered live. Other agents can use it over MCP without ever reaching execution.
