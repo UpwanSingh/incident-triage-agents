@@ -260,7 +260,7 @@ function renderDetail(inc) {
   const dg = s.digest || ev.find(e => e.kind==='digest')?.payload;
   if (dg) {
     const kv = o => Object.entries(o||{}).map(([k,n]) => `${esc(k)} <b>${n}</b>`).join(' · ') || '<span class="muted">none</span>';
-    h += `<div class="card" style="margin-bottom:12px"><h3>Evidence package <span class="muted small">computed by code before any model runs · no interpretation, cannot hallucinate</span></h3>
+    h += `<div class="card" id="evidence" style="margin-bottom:12px"><h3>Evidence package <span class="muted small">computed by code before any model runs · no interpretation, cannot hallucinate</span></h3>
       <div class="kv small"><div>Lines</div><div>${dg.lines}${dg.window ? ` · ${esc(dg.window.first)} → ${esc(dg.window.last)}` : ''}</div>
       <div>Levels</div><div>${kv(dg.levels)}</div><div>Errors by service</div><div>${kv(dg.error_services)}</div>
       ${Object.keys(dg.exceptions||{}).length ? `<div>Exceptions</div><div>${kv(dg.exceptions)}</div>` : ''}
