@@ -37,9 +37,15 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   invented log line and broken JSON injected into it. The page lists each fault and how it was recovered.
 - **Cost and time per run.** Every incident shows an agent timeline with per-call latency, tokens and estimated cost
   (about $0.003 per incident at paid Gemini prices; $0 on the free tier).
+- **A tool for other agents (MCP).** The triage team is also a Model Context Protocol server at `/mcp`, so Claude,
+  Cursor or an on-call bot can hand it an alert and get back a diagnosis and a policy-checked plan. There is no
+  approve tool: an agent calling agents still cannot get past the human.
+- **Degrades instead of dying.** When a provider reports its quota is spent, a circuit breaker skips it until it is
+  back. If every model is out, the run finishes on the deterministic rule engine, clearly labelled, rather than failing.
+  Under load the orchestrator scales linearly: 12 concurrent incidents run at 198 per minute with flat p95 latency.
 - **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
   Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
-- **Measured, not claimed.** 36 offline tests, plus a 14-scenario eval against the real model, each run twice:
+- **Measured, not claimed.** 42 offline tests, plus a 14-scenario eval against the real model, each run twice:
   **28 of 28 runs passed** (14 scenarios × 2 rounds, `gemini-3.5-flash-lite`), 0% hallucinated evidence, median 5.7 s
   and about $0.003 per incident. A keyword-only baseline passes 9 of 14.
 
@@ -98,6 +104,24 @@ decision (with the engineer's note) goes into memory for the next incident.
    the action must be in the catalog, pass policy, pass the verifier, get human approval, and is rendered from a
    template. There is a test for this.
 5. **Chaos mode proves the failure handling** on a real model run instead of only in unit tests.
+6. **Agent-to-agent, safely.** Over MCP, other agents can use the whole triage team as one tool, but approval and
+   execution are not exposed, so the human gate holds no matter who is calling.
+
+### Compared with what exists
+
+AI incident tools mostly fall into two groups: commercial AIOps and incident platforms that summarise and route
+alerts, and autonomous agents (common in hackathons) that diagnose and then remediate on their own. This project
+sits between them on purpose:
+
+| | Summarise and route | Autonomous remediation agents | This project |
+|---|---|---|---|
+| Diagnosis grounded in verbatim log lines, checked by code | rarely | varies | yes, invented lines are removed |
+| Plan restricted to a fixed action catalog, rendered from templates | n/a | rarely | yes |
+| Deterministic policy engine that overrides the model verifier | n/a | rarely | yes |
+| Human approval before anything runs, and confirmation after | partly | usually not | both |
+| Learns from the team's approvals, rejections and failed fixes | rarely | sometimes | yes |
+| Failure handling you can trigger live (chaos mode) | no | rarely | yes |
+| Usable as a tool by other agents (MCP) without bypassing the human | varies | varies | yes |
 
 ## Run it
 
@@ -137,13 +161,29 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 36 tests, offline, about 1 s
+uv run pytest                                   # 42 tests, offline, about 1 s
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 20   # 14 scenarios x 2, real model
 ```
 
 The tests inject rate limits, provider outages, malformed JSON, schema violations, invented agents, invented
 documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget
-exhaustion and double approvals. See the failure table in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#failure-handling).
+exhaustion, double approvals, quota exhaustion (circuit breaker and rule-engine degradation) and the MCP protocol.
+
+### Load test
+
+`scripts/load_test.py` pushes 48 incidents through the full pipeline (every agent, policy, verifier, store and
+trace) using the rule engine with a simulated 600 ms per model call, close to the real median. It measures the
+orchestration layer, not a model's rate limit ([load_results.json](load_results.json)):
+
+| Concurrent incidents | Throughput | p50 | p95 | Failed |
+|---|---|---|---|---|
+| 1 | 17.7 / min | 3.63 s | 3.66 s | 0 |
+| 4 | 70.0 / min | 3.63 s | 3.63 s | 0 |
+| 12 | 198.2 / min | 3.63 s | 3.64 s | 0 |
+
+Latency stays flat as concurrency grows, so throughput is bounded by the model provider's rate limit, not by the
+orchestrator. On serverless hosts each incident is its own request, so instances scale out horizontally; the store
+is the piece to swap (SQLite → Postgres) for shared memory across instances. See the failure table in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#failure-handling).
 
 ### Eval results
 
@@ -204,7 +244,19 @@ What we learned along the way:
 | GET | `/api/incidents/{id}/otel` | the run as OTLP/JSON spans (`invoke_agent`, `chat`, `execute_tool`; GenAI conventions) |
 | POST | `/api/webhooks/alertmanager` | Prometheus Alertmanager webhook; firing alerts become an incident |
 | GET | `/api/metrics` | counts, latencies, guardrail and retry totals from the trace store |
+| POST | `/mcp` | MCP server (Streamable HTTP, stateless JSON-RPC): tools `triage_incident`, `search_runbooks`, `get_incident`, `list_actions` |
 | GET | `/api/catalog`, `/api/runbooks`, `/api/samples` | |
+
+### Use it from another agent (MCP)
+
+Point any MCP client at `https://incident-triage-agents.vercel.app/mcp` (or your own `/mcp`). For Claude Code:
+
+```bash
+claude mcp add --transport http incident-triage https://incident-triage-agents.vercel.app/mcp
+```
+
+Then ask, for example, "triage these logs with incident-triage". The reply has the diagnosis, evidence, plan,
+success criteria and a review link. Plans are never executed over MCP; a human approves them in the web UI.
 
 Interactive docs at `/docs`.
 

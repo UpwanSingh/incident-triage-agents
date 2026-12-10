@@ -328,3 +328,27 @@ def test_otel_export_from_a_signed_snapshot(make, monkeypatch):
     r = other.post("/api/otel", json={"snapshot": sig["snapshot"], "token": sig["token"]})
     assert r.status_code == 200 and r.json()["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] == "invoke_agent triage"
     assert other.post("/api/otel", json={"snapshot": sig["snapshot"], "token": "bad"}).status_code == 403
+
+
+def test_quota_exhausted_everywhere_degrades_to_rules_not_failure(make):
+    from triage_agent import llm as llm_mod
+    from triage_agent.agents.mock_rules import MOCK_HANDLERS
+    from triage_agent.llm import MockProvider, TransientError
+
+    class OutOfQuota:
+        name = "model-x"
+        calls = 0
+
+        def generate(self, system, prompt, timeout):
+            OutOfQuota.calls += 1
+            raise TransientError("http 429 (rate limited)", retry_after=5000)
+
+    try:
+        orch, _ = make(providers=[OutOfQuota(), MockProvider(MOCK_HANDLERS, name="rules")])
+        iid, _ = orch.start(LOG)
+        inc = orch.run(iid)
+        assert inc["status"] == "awaiting_approval"
+        assert inc["state"]["usage"]["degraded_to_rules"] is True
+        assert OutOfQuota.calls == 1  # circuit opened after the first 429, later agents skipped it
+    finally:
+        llm_mod._OPEN_UNTIL.clear()

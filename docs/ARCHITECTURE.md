@@ -50,6 +50,7 @@ whole run: prompts sizes, outputs, tool calls, retries, provider fallbacks, guar
 | `otel.py` | Exports a run as OpenTelemetry spans (OTLP/JSON, GenAI semantic conventions); prompts and log text are not exported. |
 | `executor.py` | Renders approved actions into commands from fixed templates and runs them as a dry run, then drafts a postmortem. |
 | `store.py` | SQLite: incidents, trace events, memory and metrics. |
+| `mcp.py` | MCP server (stateless Streamable HTTP, JSON-RPC, no SDK dependency). Exposes triage, runbook search, incident lookup and the action catalog; deliberately no approve or execute tool. |
 | `main.py` | FastAPI app: REST API, rate limiting, decisions, metrics, the single-page UI. |
 
 ## The agentic pattern: propose, check, critique, revise, then ask
@@ -91,9 +92,16 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 | Agent declares a fix done too early | Plans must carry success criteria; each action has a verification template; only a human's "checks passed" resolves the incident, and a failed check reopens it and is stored in memory | `test_verification_closes_the_loop_and_failed_fixes_are_remembered`, `test_plan_that_changes_the_system_needs_success_criteria` |
 | Signal buried in a noisy log | Deterministic evidence package (first error, change events, counts, repeats) given to the analyst | `test_digest_finds_the_signal_in_a_noisy_log` |
 | Shell metacharacters in model-chosen parameters | Parameters are sanitised before they fill a template | `test_template_parameters_cannot_inject_shell` |
+| Daily quota exhausted | The provider's long retry hint opens a circuit breaker: later calls skip it until it is back, with no wasted calls or budget | `test_exhausted_daily_quota_falls_through_immediately` |
+| Every model out of quota | The run finishes on the deterministic rule engine, labelled "rules" and shown as degraded mode in the UI, instead of failing | `test_quota_exhausted_everywhere_degrades_to_rules_not_failure` |
+| Another agent tries to act over MCP | No approve or execute tool exists; triage returns a plan and a review link only | `test_mcp_handshake_and_tool_list`, `test_mcp_triage_returns_plan_but_runs_nothing` |
 | Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
 
 ## Scaling path (not built for the demo)
+
+Measured today (`scripts/load_test.py`, simulated 600 ms per model call): 1, 4 and 12 concurrent incidents give
+17.7, 70.0 and 198.2 incidents per minute with p95 latency flat at about 3.6 s and no failures. The orchestrator is
+not the bottleneck; the model provider's rate limit is.
 
 - Swap the in-process background task for a queue (Redis/SQS) and run workers horizontally; the orchestrator is
   already stateless between steps because all state lives in the store.

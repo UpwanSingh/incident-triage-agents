@@ -239,6 +239,8 @@ function renderDetail(inc) {
     h += `<div class="card chaosbox" style="margin-bottom:12px"><h3>Chaos mode <span class="muted small">faults injected into the primary model for this run</span></h3>
       ${handled.length ? handled.map(x => `<div class="small" style="color:var(--good)">✓ ${esc(x)}</div>`).join('') : '<div class="small muted">Waiting for the first fault…</div>'}</div>`;
   }
+  if ((s.usage || {}).degraded_to_rules)
+    h += `<div class="card" style="margin-bottom:12px;border-color:var(--warn,#d4a72c)"><h3>Degraded mode</h3><div class="small">Every model provider was out of quota, so some steps ran on the deterministic rule engine instead of failing. The policy engine, verifier checks and human gate still applied. Steps marked <b>rules</b> in the trace were not written by a model.</div></div>`;
   const spans = [];
   const opened = {};
   for (const e of ev) {
@@ -392,6 +394,9 @@ async function loadMetrics() {
   ].map(([l,v]) => `<div><b>${esc(v)}</b>${esc(l)}</div>`).join('');
 }
 loadRecent(); loadMetrics();
+// deep link from the MCP tool: /?incident=<id> opens that incident for review
+{ const q = new URLSearchParams(location.search).get('incident');
+  if (q) api('/api/incidents/' + encodeURIComponent(q)).then(() => open(q)).catch(() => alert('That incident is not on this server instance. On the hosted demo, triage it in this page instead; self-hosted, the link always works.')); }
 </script>
 </body>
 </html>

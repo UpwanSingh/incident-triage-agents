@@ -185,8 +185,9 @@ class MockProvider:
 
     name = "mock"
 
-    def __init__(self, handlers: dict[str, Callable[[str], dict]] | None = None):
+    def __init__(self, handlers: dict[str, Callable[[str], dict]] | None = None, name: str = "mock"):
         self.handlers = handlers or {}
+        self.name = name
         self.fail_next: list[Exception] = []  # failure injection for tests
 
     def generate(self, system: str, prompt: str, timeout: float) -> str:
@@ -259,6 +260,11 @@ class LLM:
         errors = []
         try:
             for provider in self.providers:
+                until = _OPEN_UNTIL.get(provider.name, 0.0)
+                if until > time.time():  # circuit open: its quota is spent, don't waste a call on it
+                    errors.append(f"{provider.name}: skipped, quota exhausted for {int(until - time.time())}s more")
+                    mine.append(CallRecord(provider.name, 0, 0, "skipped: circuit open (quota exhausted)", 0, 0))
+                    continue
                 try:
                     return self._with_retries(provider, system, prompt, mine)
                 except LLMError as e:
@@ -287,7 +293,9 @@ class LLM:
             except TransientError as e:
                 last = e
                 if e.retry_after and e.retry_after > self.max_wait:
-                    # e.g. a daily quota: waiting is pointless, fall through to the next provider now
+                    # e.g. a daily quota: waiting is pointless. Open the circuit so later calls skip this
+                    # provider until the server says it is back, and fall through to the next provider now.
+                    _OPEN_UNTIL[provider.name] = time.time() + e.retry_after
                     last = LLMError(f"{e} (quota exhausted, server says retry in {int(e.retry_after)}s)")
                     break
                 wait = min(e.retry_after or 0.0, self.max_wait)
@@ -305,6 +313,7 @@ class LLM:
 
 
 _THROTTLES: dict[int, Throttle] = {}
+_OPEN_UNTIL: dict[str, float] = {}  # provider name -> epoch seconds when its circuit closes again
 
 
 def _throttle_for(provider: Provider) -> Throttle | None:
@@ -344,10 +353,10 @@ def _one(kind: str) -> Provider:
     if kind == "openai_compat":
         return OpenAICompatProvider(os.environ["OPENAI_COMPAT_BASE_URL"], os.environ["OPENAI_COMPAT_MODEL"],
                                     os.environ.get("OPENAI_COMPAT_API_KEY"))
-    if kind == "mock":
+    if kind in ("mock", "rules"):
         from .agents.mock_rules import MOCK_HANDLERS
 
-        return MockProvider(MOCK_HANDLERS)
+        return MockProvider(MOCK_HANDLERS, name=kind)
     raise RuntimeError(f"unknown provider {kind!r}")
 
 
@@ -359,6 +368,12 @@ def providers_from_env() -> list[Provider]:
     # unless the chain already names gemini_backup or GEMINI_BACKUP_MODEL=none.
     if "gemini" in kinds and "gemini_backup" not in kinds and os.environ.get("GEMINI_BACKUP_MODEL", "").lower() != "none":
         kinds.insert(kinds.index("gemini") + 1, "gemini_backup")
+    # Graceful degradation: if every model is out of quota, finish the run on the deterministic rule engine
+    # (clearly labelled "rules") instead of failing. It goes before any anonymous, throttled provider, which at
+    # ~1 reply per 45 s cannot finish an 8-call pipeline inside the incident deadline anyway.
+    if os.environ.get("DEGRADE_TO_RULES", "1") != "0" and "mock" not in kinds and any(k not in ("mock", "") for k in kinds):
+        throttled = [i for i, k in enumerate(kinds) if k == "pollinations" and not os.environ.get("POLLINATIONS_API_KEY")]
+        kinds.insert(throttled[0] if throttled else len(kinds), "rules")
     providers = []
     for k in kinds:
         if not k.strip():

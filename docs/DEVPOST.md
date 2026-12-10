@@ -30,6 +30,10 @@ You paste an alert, error log or stack trace. The system:
 
 Every step is written to a trace store. The UI shows the pipeline live, with an agent timeline that gives each call's latency, tokens and estimated cost (about $0.003 per incident at paid Gemini prices). Judges can replay any incident's tool calls, outputs, retries, fallbacks and guardrail hits.
 
+**A tool for other agents.** The whole team is also an MCP server (`/mcp`, Streamable HTTP, stateless so it runs on serverless). Claude, Cursor or an on-call bot can call `triage_incident` with raw logs and get back the diagnosis, evidence, a policy-checked plan, success criteria and a review link. There is deliberately no approve or execute tool, so an agent calling agents still cannot get past the human.
+
+**Degrades instead of dying.** When a model provider says its quota is spent, a circuit breaker skips it until the server says it is back. If every model is out, the run finishes on the deterministic rule engine and the page says so plainly, instead of failing in front of the user.
+
 **Chaos mode.** Tick one box and a real run gets a provider outage, a timeout, an invented log line and broken JSON injected into the primary model. The page then lists each fault and how the system recovered: it switched to the fallback provider, retried, removed the invented line with the grounding check, and re-asked for valid JSON.
 
 ## How we built it
@@ -40,12 +44,17 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - Per-incident budgets on model calls and wall-clock time, per-IP rate limiting, a lock against double approvals.
 - Runs export as OpenTelemetry spans (GenAI semantic conventions), and Prometheus Alertmanager webhooks are accepted as input. GitHub Actions runs the suite on every push.
 - Before the final push we reviewed 2026 research on AI SRE agents (Incident-Arena, OpenRCA, Free to Look, ITBench) and changed the design to match: an evidence package, verified fixes and repeat-run evals. The write-up is `docs/IMPROVEMENT_PLAN.md`.
-- 36 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, and a full chaos run. An eval script runs 14 labelled scenarios (including a red herring, a cascade and a config crash loop) against the real model, twice each.
+- A load test pushes 48 incidents through the full pipeline at 1, 4 and 12 at a time: throughput scales linearly to 198 incidents a minute with flat p95 latency and no failures, so the model's rate limit, not the orchestrator, is the bottleneck.
+- 42 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, quota exhaustion, MCP protocol errors, and a full chaos run. An eval script runs 14 labelled scenarios (including a red herring, a cascade and a config crash loop) against the real model, twice each.
+
+## How it differs from existing tools
+Commercial AIOps and incident platforms mostly summarise and route alerts. Autonomous remediation agents, common in hackathons, diagnose and then act on their own. We sit deliberately between them: evidence is checked by code, plans can only use a fixed catalog rendered from templates, a deterministic policy engine overrides the model verifier, a human approves before and confirms after, the team's decisions and failed fixes become memory, and the failure handling can be triggered live. Other agents can use it over MCP without ever reaching execution.
 
 ## Challenges we ran into
 - Models return almost-JSON: code fences, prose, two objects in a row. Our keyless fallback model returned an object followed by a second one, which broke parsing; the eval caught it and we replaced the parser with a streaming decoder and added a test.
 - Free tiers have tight quotas (one keyless endpoint allows one reply per 45 seconds), so the adapter now paces calls and honours server hints instead of hammering.
 - Our first eval runs lost scenarios to free-tier 429s, not wrong answers. The client now reads Gemini's `retryDelay` hint and the eval paces itself.
+- During our own testing we used up the free tier's daily limit (500 requests per model). That is what led to the backup Gemini model, the circuit breaker and graceful degradation to the rule engine.
 - Making the verifier useful without making it the only safety layer. The answer was to let code enforce hard rules and let the model judge fit to the evidence.
 
 ## Accomplishments that we're proud of
@@ -62,7 +71,7 @@ Agents are most useful when the system around them is strict: typed outputs, sma
 - Slack and PagerDuty webhooks as inputs, and auth with per-team runbooks.
 
 ## Built with
-python, fastapi, pydantic, sqlite, gemini, vercel, docker, javascript, bm25
+python, fastapi, pydantic, sqlite, gemini, vercel, docker, javascript, bm25, mcp, opentelemetry
 
 ## Third-party code and data
 Libraries: FastAPI, Uvicorn, Pydantic, httpx. Models: Google Gemini API; fallback via the Pollinations text API. Runbooks and scenarios are synthetic examples written for this project. No other code was copied.

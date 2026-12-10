@@ -1,0 +1,32 @@
+{
+  "latency_per_call_s": 0.6,
+  "rows": [
+    {
+      "concurrency": 1,
+      "incidents": 48,
+      "wall_s": 162.6,
+      "throughput_per_min": 17.7,
+      "p50_s": 3.63,
+      "p95_s": 3.66,
+      "failed": 0
+    },
+    {
+      "concurrency": 4,
+      "incidents": 48,
+      "wall_s": 41.1,
+      "throughput_per_min": 70.0,
+      "p50_s": 3.63,
+      "p95_s": 3.63,
+      "failed": 0
+    },
+    {
+      "concurrency": 12,
+      "incidents": 48,
+      "wall_s": 14.5,
+      "throughput_per_min": 198.2,
+      "p50_s": 3.63,
+      "p95_s": 3.64,
+      "failed": 0
+    }
+  ]
+}

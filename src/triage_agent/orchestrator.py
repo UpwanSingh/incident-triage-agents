@@ -63,7 +63,9 @@ PRICE_OUT_PER_M = float(os.environ.get("PRICE_OUT_PER_M", "2.50"))
 def usage_summary(calls) -> dict[str, Any]:
     t_in = sum(c.tokens_in for c in calls)
     t_out = sum(c.tokens_out for c in calls)
-    return {"model_calls": len(calls), "tokens_in": t_in, "tokens_out": t_out,
+    real = [c for c in calls if c.attempts]  # skipped (circuit-open) providers made no call
+    degraded = any(c.provider == "rules" and not c.error for c in calls)
+    return {"model_calls": len(real), "degraded_to_rules": degraded, "tokens_in": t_in, "tokens_out": t_out,
             "est_cost_usd": round(t_in / 1e6 * PRICE_IN_PER_M + t_out / 1e6 * PRICE_OUT_PER_M, 5),
             "price_basis": f"${PRICE_IN_PER_M}/M in, ${PRICE_OUT_PER_M}/M out (paid-tier list price; free tier costs $0)"}
 
@@ -240,7 +242,7 @@ class Orchestrator:
         prompt = agent.build_prompt(state)
         ctx.trace(agent.name, "start", prompt_chars=len(prompt))
         for repair in range(2):
-            if len(ctx.llm.calls) >= ctx.max_calls:
+            if sum(1 for c in ctx.llm.calls if c.attempts) >= ctx.max_calls:
                 raise BudgetExceeded(f"model call budget of {ctx.max_calls} exhausted")
             if time.monotonic() > ctx.deadline:
                 raise BudgetExceeded(f"incident deadline of {self.deadline_s}s exceeded")

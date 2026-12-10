@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from .config import load_dotenv
 from .otel import to_otlp
+from .mcp import MCPServer
 from .executor import dry_run, postmortem, verification_plan
 from .llm import LLM, providers_from_env
 from .orchestrator import MAX_INPUT_CHARS, Orchestrator
@@ -297,6 +298,35 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         import json
 
         return [{"id": s["id"], "title": s["title"], "input": s["input"]} for s in json.loads(SAMPLES.read_text())]
+
+    # ---------- MCP: the triage team as a tool for other agents ----------
+    def _mcp_server(request: Request) -> MCPServer:
+        client = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0]
+        base = os.environ.get("PUBLIC_URL") or str(request.base_url).rstrip("/")
+        return MCPServer(orch, allow=lambda: limiter.allow(client), base_url=lambda: base)
+
+    @app.post("/mcp")
+    async def mcp_post(request: Request):
+        from fastapi.concurrency import run_in_threadpool
+        from fastapi.responses import JSONResponse, Response
+
+        try:
+            msg = json.loads(await request.body())
+        except ValueError:
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}, 400)
+        server = _mcp_server(request)
+        if isinstance(msg, list):  # batches (older protocol versions)
+            replies = [r for r in [await run_in_threadpool(server.handle, m) for m in msg] if r]
+            return JSONResponse(replies) if replies else Response(status_code=202)
+        reply = await run_in_threadpool(server.handle, msg)
+        return JSONResponse(reply) if reply else Response(status_code=202)
+
+    @app.get("/mcp")
+    def mcp_get():
+        from fastapi.responses import Response
+
+        # stateless server: no server-initiated stream
+        return Response(status_code=405, headers={"allow": "POST"})
 
     @app.get("/api/runbooks")
     def runbooks():

@@ -135,6 +135,11 @@ def test_exhausted_daily_quota_falls_through_immediately():
     llm = LLM([Exhausted(), MockProvider(MOCK_HANDLERS)], sleep=slept.append)
     out = llm.complete_json("s", "<task>router</task>\nIncident input:\n<input>\ntoo many connections\n</input>")
     assert out["specialists"] and Exhausted.calls == 1 and not slept
+    # the circuit is now open: the next call skips the exhausted provider without calling it
+    llm.complete_json("s", "<task>router</task>\nIncident input:\n<input>\ntoo many connections\n</input>")
+    assert Exhausted.calls == 1 and "circuit open" in llm.calls[-2].error
+    from triage_agent import llm as llm_mod
+    llm_mod._OPEN_UNTIL.clear()
 
 
 def test_gemini_brings_a_backup_model(monkeypatch):
@@ -142,6 +147,8 @@ def test_gemini_brings_a_backup_model(monkeypatch):
 
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.setenv("LLM_PROVIDERS", "gemini,pollinations")
-    assert [p.name for p in providers_from_env()] == ["gemini", "gemini-backup", "pollinations"]
+    monkeypatch.delenv("POLLINATIONS_API_KEY", raising=False)
+    assert [p.name for p in providers_from_env()] == ["gemini", "gemini-backup", "rules", "pollinations"]
     monkeypatch.setenv("GEMINI_BACKUP_MODEL", "none")
+    monkeypatch.setenv("DEGRADE_TO_RULES", "0")
     assert [p.name for p in providers_from_env()] == ["gemini", "pollinations"]
