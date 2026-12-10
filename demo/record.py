@@ -245,8 +245,12 @@ def main() -> None:
                 zoom("#exec", 1.2)
 
         chapter("03", "A human approves, then it runs")
-        scene("Nothing has run yet. The engineer approves, and the plan now runs step by step in a sandbox simulation. "
-              "Commands come from fixed templates, never from model text, and every step is checked.", approve, min_s=5)
+        scene("Nothing has run yet. The engineer approves, and the plan now runs for real, against a live service "
+              "that is really broken with this fault. Commands come from fixed templates, never from model text, and every step is checked.", approve, min_s=5)
+        zoom(None)
+        page.wait_for_timeout(500)
+        scene("These are real health checks. Before the plan, the service answered five oh three, too many database connections. "
+              "After the plan, two hundred. It is up again.", lambda: zoom("#updown", 1.5), min_s=5)
         zoom(None)
 
         def confirm():
@@ -258,7 +262,7 @@ def main() -> None:
                 page.wait_for_timeout(500)
                 page.get_by_role("button", name="Checks passed").click()
 
-        scene("The sandbox reports that the original error stopped. But agents never declare victory: the incident only closes "
+        scene("But agents never declare victory: the incident only closes "
               "when a human confirms. A fix that does not hold reopens it, and memory remembers that.", confirm, min_s=5)
         zoom(None)
         page.wait_for_timeout(800)
@@ -321,10 +325,10 @@ def main() -> None:
         # 9. wrap up
         page.goto(title_url(k="Built to fail safely", h="56 of 56 eval runs pass",
                             p1="Retries · retry hints · provider fallback · JSON repair · schema validation · evidence grounding",
-                            p2="Sandbox execution with rollback · MCP server · OpenTelemetry export · chaos mode · 46 tests · CI",
+                            p2="Real execution with rollback · MCP server · OpenTelemetry export · chaos mode · 49 tests · CI",
                             t="incident-triage-agents.vercel.app  ·  github.com/UpwanSingh/incident-triage-agents"))
         scene("Every step is traced, and other agents can call the team as a tool over M C P, with no way past the human. "
-              "Forty six offline tests inject these failures. On the real model, fourteen labelled scenarios passed fifty six of fifty six runs, and every plan cleared its fault in the sandbox. "
+              "Forty nine offline tests inject these failures. On the real model, fourteen labelled scenarios passed fifty six of fifty six runs, and every plan cleared its fault. "
               "Try it live, with the link below.")
 
         page.goto(title_url(k="Incident Triage Agents", h="Diagnose. Retrieve. Propose. Verify.", p1="And a human makes the call.",
