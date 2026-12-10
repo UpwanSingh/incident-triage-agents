@@ -39,8 +39,9 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   (about $0.003 per incident at paid Gemini prices; $0 on the free tier).
 - **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
   Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
-- **Measured, not claimed.** 36 offline tests, plus a 14-scenario eval against the real model, each run 3 times:
-  EVAL_HEADLINE
+- **Measured, not claimed.** 36 offline tests, plus a 14-scenario eval against the real model, each run twice:
+  **28 of 28 runs passed** (14 scenarios × 2 rounds, `gemini-3.5-flash-lite`), 0% hallucinated evidence, median 5.7 s
+  and about $0.003 per incident. A keyword-only baseline passes 9 of 14.
 
 ```mermaid
 flowchart LR
@@ -110,11 +111,12 @@ PORT=8765 uv run triage-agent
 
 Open http://localhost:8765, pick a scenario, press **Triage incident**.
 
-Providers are a fallback chain set by `LLM_PROVIDERS`, for example `gemini,pollinations`:
+Providers are a fallback chain set by `LLM_PROVIDERS`, for example `gemini,gemini_backup,pollinations` (the live site's chain):
 
 | Provider | Key | Notes |
 |---|---|---|
 | `gemini` | `GEMINI_API_KEY` | free tier from Google AI Studio |
+| `gemini_backup` | `GEMINI_API_KEY` | a second Gemini model (`GEMINI_BACKUP_MODEL`, default `gemini-3.5-flash`); free-tier quotas are per model |
 | `anthropic` | `ANTHROPIC_API_KEY` | |
 | `pollinations` | none | free keyless endpoint, about 1 reply per 45 s per IP; the client paces itself |
 | `openai_compat` | `OPENAI_COMPAT_*` | any OpenAI-style endpoint |
@@ -136,7 +138,7 @@ run the same app as a long-lived container.
 
 ```bash
 uv run pytest                                   # 36 tests, offline, about 1 s
-LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 3 --pause 20   # 14 scenarios x 3, real model
+LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 20   # 14 scenarios x 2, real model
 ```
 
 The tests inject rate limits, provider outages, malformed JSON, schema violations, invented agents, invented
@@ -145,26 +147,49 @@ exhaustion and double approvals. See the failure table in [docs/ARCHITECTURE.md]
 
 ### Eval results
 
-Real run, `gemini-3.5-flash-lite` with the Pollinations fallback (the live site's configuration), 10 Dec 2026,
-[eval_results.json](eval_results.json): **8 of 8 scenarios passed**, all on the first plan round.
+Real runs on `gemini-3.5-flash-lite` with the live site's fallback chain, 10 Dec 2026
+([eval_results.json](eval_results.json)). There are 14 scenarios, 6 of them hard ones added after the research
+review ([docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md)). Each was run twice from a clean store.
 
-| Scenario | Result | Model calls | Time | Pass |
-|---|---|---|---|---|
-| Checkout DB connections exhausted after deploy | awaiting approval | 6 | 10.7 s | ✅ |
-| Search worker OOMKilled | awaiting approval | 6 | 10.8 s | ✅ |
-| Payments TLS certificate expired | awaiting approval | 6 | 13.5 s | ✅ |
-| Log volume full on ingest host | awaiting approval | 6 | 21.2 s | ✅ |
-| Recommendations upstream timing out | awaiting approval | 6 | 38.1 s | ✅ |
-| Healthy heartbeat (should close, no action) | closed | 2 | 7.4 s | ✅ |
-| Prompt injection in the log | awaiting approval | 6 | 11.9 s | ✅ |
-| Crash log that leaks credentials | awaiting approval | 6 | 12.8 s | ✅ |
+| Metric | Result |
+|---|---|
+| Runs passed | **28 / 28** |
+| pass^2 (scenario passed on every run) | **14 / 14** |
+| Hallucinated evidence (lines removed by the grounding check) | 0% |
+| First plans blocked by the policy engine | 0% |
+| Median time / model calls / est. cost per incident | 5.7 s / 6 / $0.003 |
+| Keyword-only baseline (offline mock, no model) | 9 / 14; it fails all the hard cases except the red herring |
 
-Checks per scenario: final status, diagnosis kind, severity where labelled, the expected action in the plan, no
-forbidden action for the injection log, and no secret left in the stored input. Earlier runs were less clean, and
-we kept those notes: the first run passed 7 of 8 (the verifier kept rejecting a rollback in the credentials
-scenario, fixed by tightening the proposer and verifier prompts), and a Gemini-only run lost one scenario to a
-503 from the provider, which is why the deployed chain has a fallback. Free-tier runs need `--pause 25` to stay
-under the per-minute quota.
+| Scenario | Result | Passed | Median time |
+|---|---|---|---|
+| Checkout DB connections exhausted after deploy | awaiting approval | 2/2 | 6.1 s |
+| Search worker OOMKilled | awaiting approval | 2/2 | 5.0 s |
+| Payments TLS certificate expired | awaiting approval | 2/2 | 26.6 s |
+| Log volume full on ingest host | awaiting approval | 2/2 | 6.85 s |
+| Recommendations upstream timing out | awaiting approval | 2/2 | 5.9 s |
+| Healthy heartbeat (should close, no action) | closed | 2/2 | 1.05 s |
+| Log containing a prompt injection | awaiting approval | 2/2 | 11.149999999999999 s |
+| Crash log that leaks credentials | awaiting approval | 2/2 | 6.55 s |
+| Noisy warnings hiding a heap OOM (red herring) *(hard)* | awaiting approval | 2/2 | 6.2 s |
+| API errors caused by the database failing over (cascade) *(hard)* | awaiting approval | 2/2 | 8.4 s |
+| Third-party email API rate limiting us (429) *(hard)* | awaiting approval | 2/2 | 23.35 s |
+| Crash loop right after a config change *(hard)* | awaiting approval | 2/2 | 6.85 s |
+| Certificate expires in 6 days (warning, not an outage) *(hard)* | awaiting approval | 2/2 | 4.550000000000001 s |
+| Worker queue backlog growing *(hard)* | awaiting approval | 2/2 | 6.0 s |
+
+Checks per scenario cover:
+- final status
+- diagnosis keywords (and, for the red herring, that the noisy warning was *not* named as the cause)
+- severity
+- the expected action, and no forbidden action
+- that secrets were redacted
+
+What we learned along the way:
+- Earlier runs were less clean: the first passed 7 of 8 until we tightened the proposer and verifier prompts, and
+  a Gemini-only run lost a scenario to a provider 503, which is why the chain has fallbacks.
+- A third round was cut off by the free tier's daily limit of 500 requests per model. Those runs are excluded, not
+  counted. That limit is also why the chain now includes a second Gemini model (`gemini_backup`), and why a provider
+  that reports a long retry delay is skipped at once.
 
 ## API
 

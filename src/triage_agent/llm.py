@@ -92,8 +92,8 @@ def _post(url: str, headers: dict, body: dict, timeout: float) -> dict:
 class GeminiProvider:
     name = "gemini"
 
-    def __init__(self, api_key: str, model: str):
-        self.api_key, self.model = api_key, model
+    def __init__(self, api_key: str, model: str, name: str = "gemini"):
+        self.api_key, self.model, self.name = api_key, model, name
 
     def generate(self, system: str, prompt: str, timeout: float) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
@@ -286,6 +286,10 @@ class LLM:
                 return result
             except TransientError as e:
                 last = e
+                if e.retry_after and e.retry_after > self.max_wait:
+                    # e.g. a daily quota: waiting is pointless, fall through to the next provider now
+                    last = LLMError(f"{e} (quota exhausted, server says retry in {int(e.retry_after)}s)")
+                    break
                 wait = min(e.retry_after or 0.0, self.max_wait)
             except json.JSONDecodeError as e:
                 last = LLMError(f"model returned invalid JSON: {e}")
@@ -321,6 +325,11 @@ def _one(kind: str) -> Provider:
         if not key:
             raise RuntimeError("gemini needs GEMINI_API_KEY")
         return GeminiProvider(key, os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+    if kind == "gemini_backup":  # a second Gemini model: free-tier quotas are counted per model
+        key = os.environ.get("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("gemini_backup needs GEMINI_API_KEY")
+        return GeminiProvider(key, os.environ.get("GEMINI_BACKUP_MODEL", "gemini-3.5-flash"), name="gemini-backup")
     if kind == "anthropic":
         key = os.environ.get("ANTHROPIC_API_KEY")
         if not key:

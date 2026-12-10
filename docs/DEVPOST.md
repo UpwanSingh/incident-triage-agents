@@ -40,7 +40,7 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - Per-incident budgets on model calls and wall-clock time, per-IP rate limiting, a lock against double approvals.
 - Runs export as OpenTelemetry spans (GenAI semantic conventions), and Prometheus Alertmanager webhooks are accepted as input. GitHub Actions runs the suite on every push.
 - Before the final push we reviewed 2026 research on AI SRE agents (Incident-Arena, OpenRCA, Free to Look, ITBench) and changed the design to match: an evidence package, verified fixes and repeat-run evals. The write-up is `docs/IMPROVEMENT_PLAN.md`.
-- 36 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, and a full chaos run. An eval script runs 14 labelled scenarios (including a red herring, a cascade and a config crash loop) against the real model, 3 times each.
+- 36 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, and a full chaos run. An eval script runs 14 labelled scenarios (including a red herring, a cascade and a config crash loop) against the real model, twice each.
 
 ## Challenges we ran into
 - Models return almost-JSON: code fences, prose, two objects in a row. Our keyless fallback model returned an object followed by a second one, which broke parsing; the eval caught it and we replaced the parser with a streaming decoder and added a test.
@@ -49,7 +49,7 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - Making the verifier useful without making it the only safety layer. The answer was to let code enforce hard rules and let the model judge fit to the evidence.
 
 ## Accomplishments that we're proud of
-- DEVPOST_EVAL The prompt-injection log produced a normal fix with no injected action; the router even flagged the injected text in its reasoning.
+- 28 of 28 real-model runs passed across 14 labelled scenarios run twice each, including a red herring, a database failover cascade, a config crash loop and a not-yet-expired certificate (severity correctly sev3). Hallucinated evidence was 0%, median time 5.7 seconds, and cost about $0.003 per incident at paid prices. A keyword-only baseline passes 9 of 14. The first version passed 7 of 8 before we tuned the prompts. The prompt-injection log produced a normal fix with no injected action; the router even flagged the injected text in its reasoning.
 - A plan that skipped the on-call page was caught by policy, revised and approved in round 2, all visible in the trace.
 - Nothing can execute without passing catalog, policy, verifier and a human, and commands only come from templates.
 

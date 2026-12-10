@@ -117,3 +117,21 @@ def test_retry_after_parses_gemini_and_pollinations_bodies():
     assert _retry_after(resp("Retry after 45s")) == 45
     assert _retry_after(resp("", {"retry-after": "7"})) == 7
     assert _retry_after(resp("nope")) is None
+
+
+def test_exhausted_daily_quota_falls_through_immediately():
+    from triage_agent.llm import LLM, MockProvider, TransientError
+    from triage_agent.agents.mock_rules import MOCK_HANDLERS
+
+    class Exhausted:
+        name = "primary"
+        calls = 0
+
+        def generate(self, system, prompt, timeout):
+            Exhausted.calls += 1
+            raise TransientError("http 429 (rate limited)", retry_after=6400)
+
+    slept = []
+    llm = LLM([Exhausted(), MockProvider(MOCK_HANDLERS)], sleep=slept.append)
+    out = llm.complete_json("s", "<task>router</task>\nIncident input:\n<input>\ntoo many connections\n</input>")
+    assert out["specialists"] and Exhausted.calls == 1 and not slept
