@@ -1,6 +1,7 @@
 """SQLite persistence for incidents and their trace events (stdlib only)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -28,7 +29,26 @@ CREATE TABLE IF NOT EXISTS events (
     payload TEXT NOT NULL,
     PRIMARY KEY (incident_id, seq)
 );
+CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    incident_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    prev TEXT NOT NULL,
+    hash TEXT NOT NULL
+);
 """
+
+# What goes in the audit log: every human decision and everything the executor did. Each entry carries the
+# hash of the one before it, so editing or deleting any past entry breaks every hash after it.
+AUDITED = {("human", "decision"), ("human", "verified"), ("executor", "dry_run"), ("executor", "rolled_back")}
+GENESIS = "0" * 64
+
+
+def _audit_hash(seq: int, ts: float, iid: str, actor: str, action: str, detail: str, prev: str) -> str:
+    return hashlib.sha256(json.dumps([seq, ts, iid, actor, action, detail, prev]).encode()).hexdigest()
 
 
 class Store:
@@ -123,9 +143,33 @@ class Store:
                 "INSERT INTO events VALUES (?,?,?,?,?,?)",
                 (iid, seq, ts, agent, kind, json.dumps(payload)),
             )
+            if (agent, kind) in AUDITED:
+                last = self._db.execute("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+                n, prev = (last["seq"] + 1, last["hash"]) if last else (1, GENESIS)
+                detail = json.dumps(payload, sort_keys=True)
+                self._db.execute("INSERT INTO audit VALUES (?,?,?,?,?,?,?,?)",
+                                 (n, ts, iid, agent, kind, detail, prev, _audit_hash(n, ts, iid, agent, kind, detail, prev)))
         event = {"incident_id": iid, "seq": seq, "ts": ts, "agent": agent, "kind": kind, "payload": payload}
         for listener in list(self._listeners):
             listener(event)
+
+    def audit(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM audit ORDER BY seq DESC LIMIT ?", (limit,)).fetchall()
+        return [{**dict(r), "detail": json.loads(r["detail"])} for r in rows]
+
+    def verify_audit(self) -> dict[str, Any]:
+        """Recompute the whole chain. Any edited, removed or reordered entry shows up as the first broken sequence number."""
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM audit ORDER BY seq").fetchall()
+        prev, expect = GENESIS, 1
+        for r in rows:
+            good = (r["seq"] == expect and r["prev"] == prev and
+                    r["hash"] == _audit_hash(r["seq"], r["ts"], r["incident_id"], r["actor"], r["action"], r["detail"], r["prev"]))
+            if not good:
+                return {"ok": False, "entries": len(rows), "broken_at": r["seq"], "head": prev}
+            prev, expect = r["hash"], expect + 1
+        return {"ok": True, "entries": len(rows), "broken_at": None, "head": prev}
 
     def subscribe(self, listener) -> None:
         self._listeners.append(listener)

@@ -583,3 +583,21 @@ def test_health_is_watched_before_and_after_the_plan(make):
     client.post(f"/api/incidents/{iid}/decision", json={"approve": True})
     t = client.get(f"/api/incidents/{iid}").json()["state"]["execution_summary"]["target"]
     assert [p["status"] for p in t["series"]] == [503] * 4 + [200] * 6 and t["held"] is True
+
+
+def test_audit_log_is_hash_chained_and_detects_tampering(make):
+    orch, _ = make()
+    client = TestClient(create_app(orch))
+    iid = client.post("/api/incidents", json={"input": LOG}).json()["id"]
+    assert client.get("/api/audit").json()["entries"] == []  # agents proposing is not an audited action
+    client.post(f"/api/incidents/{iid}/decision", json={"approve": True, "note": "go"})
+    client.post(f"/api/incidents/{iid}/verify", json={"passed": True})
+    log = client.get("/api/audit").json()
+    actions = [(e["actor"], e["action"]) for e in reversed(log["entries"])]
+    assert actions[0] == ("human", "decision") and ("executor", "dry_run") in actions and actions[-1] == ("human", "verified")
+    assert log["verify"]["ok"] and log["verify"]["entries"] == len(actions)
+    assert all(e["prev"] == older["hash"] for e, older in zip(log["entries"], log["entries"][1:]))
+    orch.store._db.execute("UPDATE audit SET detail=? WHERE seq=1", ('{"note": "nobody approved this", "status": "approved"}',))
+    assert client.get("/api/audit/verify").json() == {**log["verify"], "ok": False, "broken_at": 1, "head": "0" * 64}
+    orch.store._db.execute("DELETE FROM audit WHERE seq=1")
+    assert client.get("/api/audit/verify").json()["broken_at"] == 2

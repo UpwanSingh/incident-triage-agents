@@ -11,7 +11,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -395,6 +395,15 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         if not dup:
             bg.add_task(orch.run, iid)
         return {"id": iid, "deduplicated": dup, "alerts": len(firing)}
+
+    @app.get("/api/audit")
+    def audit(limit: int = Query(default=100, ge=1, le=500)):
+        """Tamper-evident log of every human decision and everything the executor did, newest first."""
+        return {"verify": orch.store.verify_audit(), "entries": orch.store.audit(limit)}
+
+    @app.get("/api/audit/verify")
+    def audit_verify():
+        return orch.store.verify_audit()
 
     @app.get("/api/metrics")
     def metrics():

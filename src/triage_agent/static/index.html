@@ -185,6 +185,7 @@
     <section class="panel">
       <h2>Live metrics <span class="muted" style="text-transform:none;letter-spacing:0">(this deployment's trace store)</span></h2>
       <div class="metrics" id="metrics"></div>
+      <div class="small muted" id="audit" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)"></div>
     </section>
   </div>
   <section class="panel" id="room">
@@ -591,6 +592,7 @@ async function loadMetrics() {
     ['Plan revisions', k.revise||0], ['Escalated', s.escalated||0],
     ['Avg agent call', `${m.agent_call_latency_ms.avg} ms`], ['Pipeline p50', `${m.pipeline_seconds.p50} s`],
   ].map(([l,v]) => `<div><b>${esc(v)}</b>${esc(l)}</div>`).join('');
+  api('/api/audit/verify').then(a => { $('audit').innerHTML = `<b style="color:${a.ok ? 'var(--good)' : 'var(--bad)'}">${a.ok ? '✓ Audit chain intact' : '✗ Audit chain broken at entry ' + a.broken_at}</b> · ${a.entries} hash-linked entries of human decisions and executed actions · <a href="/api/audit" target="_blank">view</a>`; }).catch(() => {});
 }
 renderPipe(null); renderHome(); loadRecent(); loadMetrics();
 // deep link from the MCP tool or the Slack card: /?incident=<id> opens that incident for review
