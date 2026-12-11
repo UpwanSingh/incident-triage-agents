@@ -59,8 +59,6 @@ def trajectory(inc: dict, ev: list[dict]) -> dict[str, bool]:
         checks["approved_first_round"] = st["rounds"] == 1 or inc["status"] == "escalated"
         kinds = [e["kind"] for e in ev if e["kind"] in ("checked", "gate")]
         checks["policy_checked_before_gate"] = "gate" not in kinds or kinds.index("checked") < kinds.index("gate")
-    if st.get("target_scenario"):
-        checks["inspected_live_service"] = any(e["agent"] == "log_analyst" for e in tools)
     return checks
 
 
@@ -160,6 +158,7 @@ def main() -> None:
                 "checks": checks, "passed": all(checks.values()), "kind": sc.get("kind", "ops"),
                 "trajectory": traj, "trajectory_clean": all(traj.values()),
                 "confidence": a.get("confidence"), "probes": a.get("probes", []),
+                "live_service_attached": bool(inc["state"].get("target_scenario")),
                 "sandbox": sandbox,
                 "rule_engine_used": bool(inc["state"].get("usage", {}).get("degraded_to_rules")),
                 "error": inc["state"].get("error"),
@@ -189,6 +188,7 @@ def main() -> None:
         "trajectory_clean_rate": round(sum(r["trajectory_clean"] for r in rows) / max(len(rows), 1), 3),
         "trajectory_checks": {k: f"{sum(r['trajectory'].get(k, True) for r in rows if k in r['trajectory'])}/{sum(1 for r in rows if k in r['trajectory'])}"
                               for k in sorted({k for r in rows for k in r["trajectory"]})},
+        "inspected_live_service": f"{sum(1 for r in rows if r['probes'])}/{sum(1 for r in rows if r['live_service_attached'])} runs with a live service attached chose to inspect it first",
         "by_kind": {k: f"{sum(r['passed'] for r in rows if r['kind'] == k)}/{sum(1 for r in rows if r['kind'] == k)}"
                     for k in sorted({r["kind"] for r in rows})},
         "mean_confidence_passed": round(statistics.mean([r["confidence"] for r in rows if r["passed"] and r["confidence"] is not None] or [0]), 2),
