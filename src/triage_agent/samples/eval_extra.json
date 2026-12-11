@@ -65,7 +65,8 @@
     "disk",
     "space",
     "volume",
-    "storage"
+    "storage",
+    "filesystem"
    ],
    "severity": [
     "sev3",

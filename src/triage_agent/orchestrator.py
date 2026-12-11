@@ -182,6 +182,14 @@ class Orchestrator:
         # enforce dependencies: each specialist needs the ones before it in ORDER
         deepest = max((ORDER.index(s) for s in chosen), default=0)
         chosen = ORDER[: deepest + 1]
+        # A log line cannot talk the router into closing an outage: if code counted error-level lines or 5xx
+        # responses, the full pipeline runs whatever the router decided.
+        dg = state.get("digest") or {}
+        errors = sum(n for lvl, n in (dg.get("levels") or {}).items() if lvl.lower() in ("error", "fatal", "critical", "panic"))
+        errors += sum(n for code, n in (dg.get("http_status") or {}).items() if str(code).startswith("5"))
+        if errors and len(chosen) < len(ORDER):
+            ctx.trace("orchestrator", "guardrail", rule="errors_present_cannot_close", errors=errors, router_chose=chosen)
+            chosen = list(ORDER)
         state["plan"] = {**plan, "specialists": chosen}
         ctx.trace("orchestrator", "plan", specialists=chosen, incident_kind=plan["incident_kind"], reason=plan["reason"])
 
@@ -205,8 +213,9 @@ class Orchestrator:
         state["probe_observations"] = []
         first = self._call(ctx, LOG_ANALYST, state)
         wanted = list(dict.fromkeys(first.get("probes") or []))[:MAX_PROBES]
-        if not wanted:
-            return first
+        if not wanted:  # logs can be stale or show only the symptom: with a live service, looking is not optional
+            wanted = ["service_health", "resource_usage"]
+            ctx.trace("orchestrator", "guardrail", rule="inspect_before_diagnosing", added=wanted)
         for tool in wanted:
             try:
                 out = ctx.target.observe(tool)

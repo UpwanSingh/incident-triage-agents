@@ -43,9 +43,9 @@ def _tools(state: dict[str, Any]) -> str:
     listing = "\n".join(f"- {n}: {d}" for n, d in tools.items())
     return (f"A live service is attached. Before you commit to a cause you may run up to {MAX_PROBES} read-only checks "
             f"on it (they change nothing):\n{listing}\n"
-            "Logs usually show the symptom, not what triggered it. Unless the input itself already shows the trigger "
-            "(a deploy, a config change, a specific limit that was hit), list the checks you want in probes; you will "
-            "get the results and answer again. State in probable_cause the specific figures the checks reveal "
+            "Logs usually show the symptom, not what triggered it, and they may be stale. List the one to three checks "
+            "that would best confirm or rule out your candidate causes in probes; you will get the results and "
+            "answer again. State in probable_cause the specific figures the checks reveal "
             "(for example how many workers are stuck, or which limit is exceeded), because the fix depends on them.\n\n")
 
 
@@ -62,8 +62,9 @@ def _prompt(state: dict[str, Any]) -> str:
         "supported or ruled_out with the reason. Exactly one should end up supported, and it is the probable_cause.\n\n"
         "Return JSON with keys service, error_type, severity (sev1 = outage, sev4 = minor), "
         "probable_cause, evidence (lines copied verbatim from the input or from the observations), first_seen "
-        "(timestamp or null), hypotheses ([{cause, verdict, reason}]), confidence (0..1: below 0.5 means a human "
-        "should double-check), probes (names of checks to run, or []).",
+        "(timestamp or null), hypotheses ([{cause, verdict, reason}]), confidence (0..1. Be calibrated: 0.9 or more only when a log line or "
+        "an observation directly shows the trigger; about 0.7 when the cause is inferred from the symptom; below 0.5 when "
+        "the input shows a failure but not why, which sends it to a human), probes (names of checks to run, or []).",
     )
 
 

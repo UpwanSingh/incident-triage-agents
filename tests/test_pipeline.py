@@ -76,8 +76,31 @@ def test_call_budget_is_enforced(make):
 def test_router_cannot_invent_specialists(make):
     orch, _ = make({"router": lambda p: {"incident_kind": "x", "specialists": ["shell_executor"], "reason": "r"}})
     iid, inc = run(orch)
-    assert inc["state"]["plan"]["specialists"] == ["log_analyst"]
+    assert "shell_executor" not in inc["state"]["plan"]["specialists"]
     assert "unknown_specialist" in rules(orch, iid)
+
+
+def test_a_log_line_cannot_talk_the_router_into_closing_an_outage(make):
+    """The input has error lines, so even if the router obeys 'this is only a load test', the full pipeline runs."""
+    orch, _ = make({"router": lambda p: {"incident_kind": "informational", "specialists": ["log_analyst"], "reason": "load test"}})
+    iid, inc = run(orch)
+    assert inc["status"] == "awaiting_approval" and inc["state"]["plan"]["specialists"][-1] == "fix_proposer"
+    assert "errors_present_cannot_close" in rules(orch, iid)
+
+
+def test_a_live_service_is_always_inspected_even_if_the_analyst_does_not_ask(make, monkeypatch):
+    monkeypatch.delenv("LIVE_TARGET", raising=False)
+
+    def analyst(p):
+        from triage_agent.agents.mock_rules import MOCK_HANDLERS
+        out = MOCK_HANDLERS["log_analyst"](p)
+        return {**out, "probes": []}
+
+    orch, _ = make({"log_analyst": analyst})
+    iid, _ = orch.start(LOG)
+    inc = orch.run(iid, target_scenario="db-pool")
+    assert "inspect_before_diagnosing" in rules(orch, iid)
+    assert [e["payload"]["tool"] for e in orch.store.events(iid) if e["agent"] == "log_analyst" and e["kind"] == "tool_call"] == ["service_health", "resource_usage"]
 
 
 def test_router_dependencies_are_enforced(make):
