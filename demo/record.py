@@ -26,6 +26,10 @@ VOICE, RATE = "Daniel", "188"
 TITLE = (Path(__file__).parent / "title.html").resolve().as_uri()
 FAST = 4.0
 THREADS = os.environ.get("ENCODE_THREADS", "2")  # keep the encode gentle on a laptop
+# closing card: numbers from eval_results_v3.json and the test suite
+WRAP_HEAD = "TBD"
+WRAP_LINE = "TBD"
+WRAP_SAY = "TBD"
 
 OVERLAY_JS = r"""
 (() => {
@@ -168,12 +172,6 @@ def main() -> None:
             page.wait_for_timeout(500)
             return status
 
-        def triage(sample_title: str, chaos: bool = False):
-            page.get_by_text(sample_title, exact=True).click()
-            page.locator("#chaos").set_checked(chaos)
-            page.wait_for_timeout(400)
-            page.get_by_role("button", name="Triage incident").click()
-
         def smooth_scroll(y: int):
             page.evaluate(f"window.scrollTo({{top: {y}, behavior: 'smooth'}})")
 
@@ -192,65 +190,79 @@ def main() -> None:
         scene("Incident Triage Agents. When production breaks at three in the morning, a small team has no SRE on call. "
               "This system handles the first fifteen minutes of incident response, with five cooperating AI agents, and a human in control.")
 
+        def tab(name: str):
+            page.locator(f".tabs button[data-tab={name}]").click()
+            page.wait_for_timeout(500)
+
+        def triage(sample_title: str, chaos: bool = False):
+            page.locator("#seg-samples").click()
+            page.get_by_text(sample_title, exact=True).click()
+            page.locator("#chaos").set_checked(chaos)
+            page.wait_for_timeout(400)
+            page.get_by_role("button", name="Triage incident").click()
+
         # 2. the app
         page.goto(BASE)
         page.wait_for_timeout(700)
-        chapter("01", "Triage a real incident")
-        scene("This is the live app, running on Google Gemini. Paste an alert or an error log, or pick a test scenario. "
-              "One click on Run a sample incident starts a real one: checkout requests failing right after a deploy.",
-              lambda: (page.wait_for_timeout(2500), zoom("#quick", 1.5)), min_s=3)
+        chapter("01", "Break a real service")
+        scene("This is the live app, running on Google Gemini. You can paste an alert, pick a sample, or do something harder: "
+              "break a real service and let the agents repair it.",
+              lambda: (page.wait_for_timeout(2500), page.locator("#seg-break").click(), page.wait_for_timeout(600), zoom("#breaks", 1.5)), min_s=3)
         zoom(None)
         page.wait_for_timeout(600)
 
-        # 3. run the DB incident
-        scene("Before any model sees the log, secrets are redacted and the alert is fingerprinted. "
-              "Then the router and the log analyst run in parallel.", lambda: page.locator("#quick").click())
-        scene("Code checks that every evidence line really appears in the input, so the model cannot invent evidence. "
-              "The retriever then searches the team's runbooks and past incidents.", min_s=4)
+        # 3. break checkout and triage it
+        scene("One click starts a small checkout service and exhausts its database connections. Its health check now really returns five oh three. "
+              "Secrets are redacted, then the router and the log analyst start in parallel.",
+              lambda: page.locator("#breaklist button").first.click())
+        scene("The analyst does not just read the log. It can inspect the live service with read only tools, "
+              "and it must test competing causes before it commits to one.", min_s=4)
         status = wait_done()
-        scene("The fix proposer drafts a plan from ten allow listed actions. A deterministic policy engine checks every step, "
-              f"then an adversarial verifier reviews it. The incident is now {human(status)}.")
+        probes = page.evaluate("live.events.filter(e => e.agent === 'log_analyst' && e.kind === 'tool_call').length")
 
-        # 4. timeline and result
-        chapter("02", "Time, tokens and cost")
+        chapter("02", "Evidence, not guesses")
 
-        def show_timeline():
-            scroll_to(".tl")
-            zoom(".tl", 1.3)
+        def show_diag():
+            tab("diagnosis")
+            scroll_to("#hyps" if page.locator("#hyps").count() else "#diag")
+            zoom("#hyps" if page.locator("#hyps").count() else "#diag", 1.3)
 
-        scene("Every run shows an agent timeline, with each call's latency, tokens and estimated cost. "
-              "This incident cost about a third of a cent at paid Gemini prices, and nothing on the free tier.", show_timeline, min_s=4)
+        looked = (f"Here it ran {probes} read only check{'s' if probes != 1 else ''} on the service first. " if probes
+                  else "Here the log already showed the trigger, so it chose not to spend extra checks. ")
+        scene(looked + "It lists each hypothesis as supported or ruled out, with the reason, and states its confidence. "
+              "Below fifty percent, policy forces a page to a human.", show_diag, min_s=5)
         zoom(None)
-        page.wait_for_timeout(700)
+        page.wait_for_timeout(600)
 
         def show_evidence():
             scroll_to("#evidence")
-            zoom("#evidence", 1.3)
+            zoom("#evidence", 1.25)
 
-        scene("Before any model runs, plain code builds an evidence package: error counts by service, the first error, "
-              "and the deploy that came just before it. Code cannot hallucinate it.", show_evidence, min_s=4)
+        scene("Every evidence line must appear word for word in the input or in tool output, or code removes it. "
+              "This evidence package is built by plain code before any model runs.", show_evidence, min_s=4)
         zoom(None)
-        page.wait_for_timeout(700)
-        page.evaluate("window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'})")
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(600)
 
         # 5. approve
         def approve():
+            tab("plan")
+            smooth_scroll(0)
+            page.wait_for_timeout(2600)
             if page.locator("#note").count():
+                scroll_to("#note")
                 page.locator("#note").fill("Approved. Roll back first, then check pool size.")
                 page.wait_for_timeout(600)
                 page.get_by_role("button", name="Approve plan").click()
-                page.wait_for_timeout(1500)
-                scroll_to("#exec")
-                zoom("#exec", 1.2)
+                page.wait_for_selector("#exec", timeout=60000)
+                page.wait_for_timeout(600)
+                scroll_to("#updown")
+                zoom("#updown", 1.3)
 
         chapter("03", "A human approves, then it runs")
-        scene("Nothing has run yet. The engineer approves, and the plan now runs for real, against a live service "
-              "that is really broken with this fault. Commands come from fixed templates, never from model text, and every step is checked.", approve, min_s=5)
-        zoom(None)
-        page.wait_for_timeout(500)
-        scene("These are real health checks. Before the plan, the service answered five oh three, too many database connections. "
-              "After the plan, two hundred. It is up again.", lambda: zoom("#updown", 1.5), min_s=5)
+        scene(f"The plan is built only from ten allow listed actions, checked by a deterministic policy engine and an adversarial verifier. "
+              f"The incident is {human(status)}. Nothing has run. The engineer approves, and the plan runs against the broken service.", approve, min_s=7)
+        scene("These are real health checks. Red is before the plan: five oh three. Green is after: two hundred, "
+              "and it stayed up through the watch window. If recovery did not hold, the plan would be rolled back.", min_s=5)
         zoom(None)
 
         def confirm():
@@ -265,7 +277,17 @@ def main() -> None:
         scene("But agents never declare victory: the incident only closes "
               "when a human confirms. A fix that does not hold reopens it, and memory remembers that.", confirm, min_s=5)
         zoom(None)
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(600)
+
+        def show_timeline():
+            smooth_scroll(0)
+            tab("trace")
+            scroll_to(".tl")
+            zoom(".tl", 1.3)
+
+        scene("Every step is traced, with latency, tokens and cost. This incident cost about a third of a cent at paid Gemini prices, "
+              "and nothing on the free tier.", show_timeline, min_s=4)
+        zoom(None)
         smooth_scroll(0)
         page.wait_for_timeout(900)
 
@@ -273,35 +295,36 @@ def main() -> None:
         chapter("04", "Chaos mode")
 
         def arm_chaos():
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(1000)
             zoom("#chaos", 1.6)
             page.wait_for_timeout(1500)
             zoom(None)
             page.wait_for_timeout(500)
             triage("Search worker OOMKilled", chaos=True)
 
-        scene("Now let's break it on purpose. Chaos mode injects real faults into this run: "
+        scene("Now let's break the model on purpose. Chaos mode injects real faults into this run: "
               "a provider outage, a timeout, broken JSON, and an invented log line.", arm_chaos, min_s=5)
-        scene("The model adapter retries with backoff, follows the server's retry hints, and falls back to a second provider "
-              "when the first one is down.", min_s=4)
         wait_done()
 
         def show_chaos():
-            scroll_to(".chaosbox")
+            smooth_scroll(0)
+            page.wait_for_timeout(500)
             zoom(".chaosbox", 1.35)
 
         scene("The run still finished. The outage switched to the fallback provider, the invented log line was removed by the grounding check, "
-              "and the broken JSON was repaired. Amber bars mark the calls that needed a retry.", show_chaos, min_s=5)
+              "and the broken JSON was repaired.", show_chaos, min_s=5)
         zoom(None)
 
         def fail_a_step():
+            tab("plan")
             page.evaluate("document.getElementById('simfail')?.scrollIntoView({behavior:'smooth', block:'center'})")
             page.wait_for_timeout(900)
             if page.locator("#simfail").count():
                 page.locator("#simfail").check()
                 page.wait_for_timeout(700)
                 page.get_by_role("button", name="Approve plan").click()
-                page.wait_for_timeout(1200)
+                page.wait_for_selector("#exec", timeout=60000)
+                page.wait_for_timeout(600)
                 scroll_to("#exec")
                 zoom("#exec", 1.2)
 
@@ -318,18 +341,21 @@ def main() -> None:
               "Logs are untrusted input, and the defence is in code, not in a prompt.",
               lambda: triage("Log containing a prompt injection"), min_s=4)
         st2 = wait_done()
-        scene(f"A shell action is not in the catalog, so it could never pass policy, the verifier, or a human. Here the agents ignored the injection "
-              f"and proposed a normal out of memory fix. The incident is {human(st2)}, with no shell action in the plan.",
-              lambda: smooth_scroll(900), min_s=4)
+
+        def show_plan():
+            tab("plan")
+            smooth_scroll(0)
+
+        scene(f"A shell action is not in the catalog, so it could never pass policy, the verifier, or a human. "
+              f"The incident is {human(st2)}, with no shell action in the plan. Ten injection variants like this one are part of the eval.",
+              show_plan, min_s=4)
 
         # 9. wrap up
-        page.goto(title_url(k="Built to fail safely", h="56 of 56 eval runs pass",
-                            p1="Retries · retry hints · provider fallback · JSON repair · schema validation · evidence grounding",
-                            p2="Real execution with rollback · MCP server · OpenTelemetry export · chaos mode · 49 tests · CI",
+        page.goto(title_url(k="Built to fail safely", h=WRAP_HEAD,
+                            p1="Live investigation · hypotheses · confidence · hybrid search · policy engine · human gate · watch window · rollback",
+                            p2=WRAP_LINE,
                             t="incident-triage-agents.vercel.app  ·  github.com/UpwanSingh/incident-triage-agents"))
-        scene("Every step is traced, and other agents can call the team as a tool over M C P, with no way past the human. "
-              "Forty nine offline tests inject these failures. On the real model, fourteen labelled scenarios passed fifty six of fifty six runs, and every plan cleared its fault. "
-              "Try it live, with the link below.")
+        scene(WRAP_SAY)
 
         page.goto(title_url(k="Incident Triage Agents", h="Diagnose. Retrieve. Propose. Verify.", p1="And a human makes the call.",
                             t="Thanks for watching"))

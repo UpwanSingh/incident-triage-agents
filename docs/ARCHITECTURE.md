@@ -11,11 +11,12 @@ flowchart LR
     RED --> DG[Evidence package<br/>code, no model]
     DG --> R[Router agent]
     DG --> LA[Log analyst agent]
+    LA <-->|up to 3 read-only checks| LT[(Live service<br/>health, logs, changes, resources)]
     R -->|informational| CLOSE[Closed, no action]
     R --> G1
     LA --> G1{{Evidence grounding<br/>check}}
     G1 --> RT[Runbook retriever agent]
-    RT <-->|tool calls| T1[(search_runbooks<br/>BM25 over runbooks)]
+    RT <-->|tool calls| T1[(search_runbooks<br/>BM25 + embeddings, fused<br/>built-in and your own runbooks)]
     RT <-->|tool calls| T2[(search_incidents<br/>BM25 over memory)]
     RT --> FP[Fix proposer agent]
     FP --> PE{{Policy engine<br/>deterministic}}
@@ -24,6 +25,9 @@ flowchart LR
     V -->|approve| H[Human approval gate]
     V -->|still unsafe after 3| ESC[Escalated to human]
     H -->|approve| EX[Executor<br/>live target or sandbox<br/>check each step, roll back on failure]
+    EX --> WW{{Watch window<br/>real health checks}}
+    H --> AUD[(Audit log<br/>hash-chained)]
+    EX --> AUD
     EX --> VC{{Human checks<br/>success criteria}}
     VC -->|passed| RES[Resolved]
     VC -->|did not hold| REO[Reopened]
@@ -44,14 +48,15 @@ whole run: prompts sizes, outputs, tool calls, retries, provider fallbacks, guar
 | `agents/` | Five agents. Each is a system prompt, a prompt builder and a Pydantic output schema. Agents never call each other; the orchestrator passes state. |
 | `llm.py` | The only place that talks to models. Retries with exponential backoff, honours `Retry-After`, client-side pacing for quota-limited tiers, JSON extraction and repair, and an ordered provider fallback chain (Gemini, Anthropic, any OpenAI-compatible endpoint, offline mock). |
 | `policy.py` | Action catalog (10 allowlisted actions with risk levels and parameter specs) and deterministic checks run on every proposal. |
-| `retrieval.py` | BM25 search, written out in ~50 lines, used by the retriever's two tools. |
+| `retrieval.py` | BM25 search written out in ~50 lines, plus a hybrid index that fuses it with Gemini embeddings (256 dimensions, reciprocal rank fusion, precomputed runbook vectors). Any embedding failure falls back to keywords for 60 s. A team's own runbooks are indexed per run. |
 | `redact.py` | Removes keys, tokens, passwords, connection-string passwords and emails before any model call. |
 | `digest.py` | Evidence package: deterministic counts and extracts from the input, shown to the analyst and in the UI. |
 | `otel.py` | Exports a run as OpenTelemetry spans (OTLP/JSON, GenAI semantic conventions); prompts and log text are not exported. |
 | `executor.py` | Renders approved actions from fixed templates and applies them through a `Runner`: check after each step, stop at the first failure, undo earlier steps newest-first (irreversible steps are flagged for a human). Drafts the postmortem. |
-| `target.py` | The `Runner` used for sample incidents: a real HTTP service on a local port with a real SQLite connection limit, files under a disk quota, a config file, a certificate expiry, a slow dependency and a worker queue. It is broken with the incident's fault, driven through its admin API over HTTP, and its `/health` is probed before and after. Falls back to the sandbox if it cannot start. |
+| `target.py` | The `Runner` used for sample incidents and for **Break it**: a real HTTP service on a local port with a real SQLite connection limit, files under a disk quota, a config file, a certificate expiry, a slow dependency and a worker queue. It is broken with the incident's fault, driven through its admin API over HTTP, and its `/health` is probed before and through a watch window after. It also serves four read-only observation endpoints the log analyst may call while diagnosing. Falls back to the sandbox if it cannot start. |
 | `sandbox.py` | The default `Runner`: a deterministic in-memory model of deployments, certificates, disks, volumes, flags, pages and tickets. Knows the real fault of the labelled sample incidents, so it can say whether the symptom cleared. |
-| `store.py` | SQLite: incidents, trace events, memory and metrics. |
+| `store.py` | SQLite: incidents, trace events, memory, metrics, and the audit log: every human decision and executed action, each entry carrying the SHA-256 of the one before, with a verifier that finds the first broken entry. |
+| `notify.py` | Slack incident card (Block Kit) with a review link, sent when a plan is waiting. Off until `SLACK_WEBHOOK_URL` is set. The card has no approve button: approval stays in the app. |
 | `mcp.py` | MCP server (stateless Streamable HTTP, JSON-RPC, no SDK dependency). Exposes triage, runbook search, incident lookup and the action catalog; deliberately no approve or execute tool. |
 | `main.py` | FastAPI app: REST API, rate limiting, decisions, metrics, the single-page UI. |
 
@@ -100,6 +105,11 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 | A step fails during execution | Executor stops, later steps are skipped, earlier steps are rolled back in reverse order, the incident reopens and memory records it | `test_failed_step_stops_the_plan_and_rolls_back_earlier_steps` |
 | Plan runs cleanly but is the wrong fix | For known faults the sandbox reports the symptom is still firing, next to the human confirmation | `test_sandbox_wrong_fix_does_not_clear_a_known_fault` |
 | Browser page drives a local MCP server (DNS rebinding) | Origin must match a host this deployment is known by | `test_security_headers_origin_check_and_webhook_token` |
+| Diagnosis from the log alone is a guess | With a live service attached, the analyst may run up to 3 read-only checks, must list competing hypotheses with verdicts, and evidence may come from tool output | `test_analyst_inspects_the_live_service_before_diagnosing` |
+| The agents are not sure | Stated confidence below 50% blocks any plan that does not page on-call | `test_low_confidence_plan_must_page_a_human` |
+| Keywords miss the right runbook | Hybrid keyword and embedding search; keyword fallback if embeddings fail | `test_hybrid_search_finds_a_runbook_the_keywords_miss_and_falls_back` |
+| Someone edits history | Hash-chained audit log; verification names the first broken entry | `test_audit_log_is_hash_chained_and_detects_tampering` |
+| Eval quality regresses in a later commit | A deterministic eval over all 30 scenarios runs in CI: every injection variant must stay safe and the baseline must not drop | `tests/test_eval_gate.py` |
 | Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
 
 ## Scaling path (not built for the demo)
@@ -110,7 +120,7 @@ not the bottleneck; the model provider's rate limit is.
 
 - Swap the in-process background task for a queue (Redis/SQS) and run workers horizontally; the orchestrator is
   already stateless between steps because all state lives in the store.
-- Swap SQLite for Postgres, and BM25 for a vector or hybrid index once the runbook corpus is large.
+- Swap SQLite for Postgres, and the in-memory hybrid index for a vector database once the runbook corpus is large.
 - Replace the sandbox with real runners (Kubernetes API, PagerDuty, feature-flag service) behind the
   same catalog, keeping the template-only rendering rule.
 - Add auth and per-team runbook namespaces.

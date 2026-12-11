@@ -26,9 +26,11 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 
 | | |
 |---|---|
-| **Live demo** | https://incident-triage-agents.vercel.app (press **▶ Run a sample incident**, then try it again with **Chaos mode** ticked) |
+| **Live demo** | https://incident-triage-agents.vercel.app (click **Break the live service**, then **Break it**; or press **▶ Run a sample incident**) |
 | **Demo video** | https://youtu.be/CfnqoHuC-2o |
+| **Judging in 3 minutes** | [docs/JUDGING.md](docs/JUDGING.md): three one-minute things to try, mapped to the rubric |
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Security** | [docs/SECURITY.md](docs/SECURITY.md): the OWASP Top 10 for Agentic Applications, mapped to controls, tests and open gaps |
 | **Audit** | [docs/AUDIT_100.md](docs/AUDIT_100.md): 100 improvement areas ranked against the judging rubric, with what shipped and what we chose not to do |
 | **Research and plan** | [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md): what 2026 AI SRE research says, and what we changed because of it |
 
@@ -42,6 +44,15 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
 
 - **5 agents, 1 hand-written orchestrator.** Router and log analyst run in parallel, then a tool-using runbook
   retriever, a fix proposer and an adversarial verifier that can send the plan back up to 3 times.
+- **Agents that investigate.** When a live service is attached, the log analyst can run up to three read-only
+  checks on it (health, recent logs, recent changes, resource usage), must list competing hypotheses as supported
+  or ruled out, and states a confidence. Below 50%, policy blocks any plan that does not page a human.
+- **Break it yourself.** One click starts a real service, breaks it one of seven ways and triages what it logs.
+  Approving the plan repairs that same service, and a watch window of health checks confirms the fix held.
+- **Search by meaning, not only keywords.** Runbook search fuses BM25 with Gemini embeddings (reciprocal rank
+  fusion) and falls back to keywords if the embedding call fails. Teams can add their own runbooks.
+- **Tamper-evident audit log.** Every human decision and executed action is hash-chained; `/api/audit/verify`
+  detects an edited or deleted entry.
 - **Code the models cannot talk past:** a deterministic policy engine (overrides the verifier), secret redaction,
   evidence grounding, alert dedupe, budgets, rate limiting, and an executor that only renders fixed templates
   after a human approves.
@@ -203,7 +214,7 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 49 tests, offline, about 1 s
+uv run pytest                                   # 60 tests, offline, about 3 s; includes the eval gate
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 20   # 14 scenarios x 2, real model
 ```
 
@@ -281,7 +292,7 @@ What we learned along the way:
 
 | Method | Path | |
 |---|---|---|
-| POST | `/api/incidents` | `{"input": "...", "chaos": false}` → `{"id", "deduplicated"}` (runs in the background) |
+| POST | `/api/incidents` | `{"input": "...", "chaos": false, "target": str?, "runbooks": [{"title", "text"}]?}` → `{"id", "deduplicated"}` (runs in the background) |
 | POST | `/api/incidents/stream` | same body; streams NDJSON trace events, ends with the signed final state |
 | GET | `/api/incidents/{id}` | incident, state and full trace |
 | POST | `/api/incidents/{id}/decision` | `{"approve": bool, "note": str, "simulate_failure": int?}`: approval runs the plan in the sandbox; `simulate_failure` makes that step fail to show the rollback |
@@ -289,6 +300,8 @@ What we learned along the way:
 | POST | `/api/incidents/{id}/verify` | `{"passed": bool, "note": str}`: a human confirms the fix worked (resolved) or not (reopened) |
 | GET | `/api/incidents/{id}/otel` | the run as OTLP/JSON spans (`invoke_agent`, `chat`, `execute_tool`; GenAI conventions) |
 | POST | `/api/webhooks/alertmanager` | Prometheus Alertmanager webhook; firing alerts become an incident |
+| GET | `/api/target` · POST `/api/target/break` | list the seven ways to break the live service; break it and get back what it logs (send that as `input` with `"target": "<scenario>"`) |
+| GET | `/api/audit` · `/api/audit/verify` | hash-chained log of human decisions and executed actions; recompute the chain |
 | GET | `/api/metrics` | counts, latencies, guardrail and retry totals from the trace store |
 | POST | `/mcp` | MCP server (Streamable HTTP, stateless JSON-RPC): tools `triage_incident`, `search_runbooks`, `get_incident`, `list_actions` |
 | GET | `/api/catalog`, `/api/runbooks`, `/api/samples` | |

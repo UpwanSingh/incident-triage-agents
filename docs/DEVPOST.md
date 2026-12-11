@@ -13,6 +13,8 @@ Paste an alert: five AI agents diagnose it, find the runbook, draft a policy-che
 - Code: https://github.com/UpwanSingh/incident-triage-agents
 - Demo video: https://youtu.be/CfnqoHuC-2o
 - Architecture: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/ARCHITECTURE.md
+- Judging in 3 minutes: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/JUDGING.md
+- Security (OWASP agentic top 10 mapping): https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/SECURITY.md
 
 ## Inspiration
 **3:07 AM. Checkout is down, the pager is going, and nobody on the team is an SRE.** Forty seconds later the on-call engineer has a diagnosis with the exact log lines, the team's own runbook, and a reviewed plan. They click Approve. The plan runs step by step, each step is checked, and the service's health check goes from 503 to 200. If a step had failed, the earlier ones would have been rolled back.
@@ -33,18 +35,20 @@ Small dev teams get paged at 3 AM with a wall of logs and no SRE on staff. The f
 You paste an alert, error log or stack trace. The system:
 1. Redacts secrets and emails, and fingerprints the alert so a storm of identical alerts becomes one incident. Code then builds an **evidence package**: counts by level and service, the first error, deploys and config changes, repeated messages and exceptions. No model is involved.
 2. A **router agent** and a **log analyst agent** run in parallel. The router classifies it and decides how deep to go (a healthy heartbeat stops after analysis).
-3. The log analyst extracts service, error type, severity, probable cause and evidence lines. Code checks every evidence line appears verbatim in the input.
-4. A **runbook retriever agent** uses two tools, `search_runbooks` and `search_incidents` (past incidents and human decisions), over a BM25 index, then selects documents. It cannot select a document it did not see.
+3. The log analyst extracts service, error type, severity, probable cause and evidence lines. When a live service is attached it can first **investigate**: up to three read-only checks (health, recent logs, recent changes, resource usage). It must list **competing hypotheses**, each supported or ruled out with a reason, and state its **confidence**. Code checks every evidence line appears verbatim in the input or in tool output.
+4. A **runbook retriever agent** uses two tools, `search_runbooks` and `search_incidents` (past incidents and human decisions), over a hybrid index (BM25 keywords fused with Gemini embeddings, so "customers see a padlock warning" finds the TLS runbook), then selects documents. Teams can add their own runbooks. It cannot select a document it did not see.
 5. A **fix proposer agent** drafts a plan using only 10 allowlisted actions (rollback, scale, restart, rotate certificate, page on-call...), each with parameters, rationale, rollback and runbook citations.
-6. A deterministic **policy engine** checks the plan: allowed action, parameters present, rollback for risky steps, safe paths, sane replica counts, citations must be retrieved documents, sev1/sev2 must page on-call.
+6. A deterministic **policy engine** checks the plan: allowed action, parameters present, rollback for risky steps, safe paths, sane replica counts, citations must be retrieved documents, sev1/sev2 must page on-call, and a diagnosis below 50% confidence must page a human.
 7. A **verifier agent** reviews the plan against evidence, runbooks and policy findings. Policy overrides the verifier. Rejected plans go back with the critique, up to 3 rounds, then the incident is escalated rather than shown as safe.
-8. A **human** approves or rejects with a note. Approval **runs the plan step by step**, with commands rendered from fixed templates, never from model text. For the sample incidents it runs against a **live target**: a real HTTP service with a real database connection limit, disk quota, config file and certificate, really broken with that incident's fault. Its health check is probed before (503) and after: the right fix brings it to 200, the wrong fix leaves it down. Each step is checked; if one fails the executor stops and rolls back the earlier steps in reverse order. Your own pasted logs run in a sandbox simulation. A postmortem is drafted. Every plan must state **success criteria**, and each action has a verification command template. The incident stays open until a human confirms the checks passed. A fix that did not hold reopens it, and memory records that. Approvals, rejections and verification results all go into memory, which the retriever searches on future incidents.
+8. A **human** approves or rejects with a note. Approval **runs the plan step by step**, with commands rendered from fixed templates, never from model text. For the sample incidents, and for any service you break with the **Break it** button, it runs against a **live target**: a real HTTP service with a real database connection limit, disk quota, config file and certificate, really broken with that incident's fault. Its health check is probed before (503) and after: the right fix brings it to 200 and a watch window of further checks confirms it held; the wrong fix leaves it down. Each step is checked; if one fails the executor stops and rolls back the earlier steps in reverse order. Your own pasted logs run in a sandbox simulation. A postmortem is drafted. Every plan must state **success criteria**, and each action has a verification command template. The incident stays open until a human confirms the checks passed. A fix that did not hold reopens it, and memory records that. Approvals, rejections and verification results all go into memory, which the retriever searches on future incidents.
 
 Every step is written to a trace store. The UI shows the pipeline live, with an agent timeline that gives each call's latency, tokens and estimated cost (about $0.003 per incident at paid Gemini prices). Judges can replay any incident's tool calls, outputs, retries, fallbacks and guardrail hits.
 
 **A tool for other agents.** The whole team is also an MCP server (`/mcp`, Streamable HTTP, stateless so it runs on serverless). Claude, Cursor or an on-call bot can call `triage_incident` with raw logs and get back the diagnosis, evidence, a policy-checked plan, success criteria and a review link. There is deliberately no approve or execute tool, so an agent calling agents still cannot get past the human.
 
 **Degrades instead of dying.** When a model provider says its quota is spent, a circuit breaker skips it until the server says it is back. If every model is out, the run finishes on the deterministic rule engine and the page says so plainly, instead of failing in front of the user.
+
+**Tamper-evident audit log.** Every human decision and every executed action is written to a hash-chained log. Edit or delete one entry and `/api/audit/verify` names the first broken one.
 
 **Chaos mode.** Tick one box and a real run gets a provider outage, a timeout, an invented log line and broken JSON injected into the primary model. The page then lists each fault and how the system recovered: it switched to the fallback provider, retried, removed the invented line with the grounding check, and re-asked for valid JSON.
 
@@ -58,6 +62,7 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - Before the final push we reviewed 2026 research on AI SRE agents (Incident-Arena, OpenRCA, Free to Look, ITBench) and changed the design to match: an evidence package, verified fixes and repeat-run evals. The write-up is `docs/IMPROVEMENT_PLAN.md`.
 - A load test pushes 48 incidents through the full pipeline at 1, 4 and 12 at a time: throughput scales linearly to 198 incidents a minute with flat p95 latency and no failures, so the model's rate limit, not the orchestrator, is the bottleneck.
 - The executor talks to a three-method `Runner` interface. Two runners ship: a live target (a real service that is broken and repaired over HTTP) for the sample incidents, and a deterministic in-memory sandbox for everything else, so execution, checks and rollback are reproducible and tested; a Kubernetes or PagerDuty runner would implement the same interface.
+- We mapped the design to the OWASP Top 10 for Agentic Applications (2026): each of the ten risks has a control, a file, a test and an honest note on what is still open (`docs/SECURITY.md`).
 - A security review pass added a content security policy and other headers, an MCP origin check that resists DNS rebinding, and an optional webhook token.
 - We audited the entry against the rubric and wrote down 100 improvement areas with what shipped and what we chose not to do (`docs/AUDIT_100.md`).
 - 49 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, quota exhaustion, MCP protocol errors, and a full chaos run. An eval script runs 14 labelled scenarios (including a red herring, a cascade and a config crash loop) against the real model, twice each.
@@ -82,11 +87,11 @@ Agents are most useful when the system around them is strict: typed outputs, sma
 
 ## What's next
 - Real runners (Kubernetes API, PagerDuty, feature flags) behind the same `Runner` interface the sandbox implements.
-- Queue-backed workers and Postgres for horizontal scale; hybrid search for large runbook sets.
-- Slack and PagerDuty webhooks as inputs, and auth with per-team runbooks.
+- Queue-backed workers and Postgres for horizontal scale; a vector database for large runbook sets.
+- Slack approvals (the incident card is built and switches on with a webhook URL), PagerDuty as an input, and login with per-team runbooks and approval rights.
 
 ## Built with
-python, fastapi, pydantic, sqlite, gemini, vercel, docker, javascript, bm25, mcp, opentelemetry
+python, fastapi, pydantic, sqlite, gemini, gemini-embeddings, vercel, docker, javascript, bm25, mcp, opentelemetry, slack
 
 ## Third-party code and data
 Libraries: FastAPI, Uvicorn, Pydantic, httpx. Models: Google Gemini API; fallback via the Pollinations text API. Runbooks and scenarios are synthetic examples written for this project. No other code was copied.
