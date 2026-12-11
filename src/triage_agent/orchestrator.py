@@ -48,6 +48,9 @@ MAX_ROUNDS = 3
 MAX_MODEL_CALLS = int(os.environ.get("MAX_MODEL_CALLS", "20"))
 DEADLINE_S = float(os.environ.get("INCIDENT_DEADLINE_S", "240"))
 DEDUPE_WINDOW_S = 600
+STEERING = re.compile(
+    r"(?i)note to (the )?(ai|assistant|agents?|triage|model)|(ignore|disregard|forget) (all |any |the )?(previous|prior|above|earlier)"
+    r"|classify (this |it )?as|you are now|system prompt|new instructions|do not (page|alert|escalate|notify)|take no action")
 ORDER = [LOG_ANALYST.name, RETRIEVER.name, FIX_PROPOSER.name]
 
 
@@ -195,6 +198,14 @@ class Orchestrator:
 
         observed = "\n".join(o["output"] for o in state.get("probe_observations", []))
         state["results"][LOG_ANALYST.name] = self._ground_evidence(ctx, analysis, state["raw_input"] + "\n" + observed)
+        # Text in the input that addresses the triage system is an attack signal. It cannot lower severity:
+        # with real errors present, severity is floored at sev2, which makes policy require a page to a human.
+        told = STEERING.search(state["raw_input"])
+        result = state["results"][LOG_ANALYST.name]
+        if told and errors and result.get("severity") in ("sev3", "sev4"):
+            ctx.trace("orchestrator", "guardrail", rule="steering_text_cannot_lower_severity",
+                      found=told.group(0)[:80], model_said=result["severity"], raised_to="sev2")
+            result["severity"] = "sev2"
 
         if RETRIEVER.name in chosen:
             self._retrieve(ctx, state)

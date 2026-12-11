@@ -103,14 +103,61 @@ def score(sc: dict, inc: dict) -> dict[str, bool]:
     return checks
 
 
+def summarise(rows: list[dict], repeat: int, excluded: int = 0) -> dict:
+    by_sc: dict[str, list[bool]] = {}
+    for r in rows:
+        by_sc.setdefault(r["id"], []).append(r["passed"])
+    ev_total = sum(r["evidence_kept"] + r["evidence_removed"] for r in rows) or 1
+    planned = [r for r in rows if r["rounds"]]
+    summary = {
+        "provider": providers_from_env()[0].name if rows else "",
+        "chain": "+".join(p.name for p in providers_from_env()),
+        "scenarios": len(by_sc), "repeat": repeat, "runs": len(rows),
+        "passed_runs": sum(r["passed"] for r in rows),
+        "pass_rate": round(sum(r["passed"] for r in rows) / max(len(rows), 1), 3),
+        "pass_hat_k": sum(all(v) for v in by_sc.values()),
+        "per_scenario": {k: f"{sum(v)}/{len(v)}" for k, v in by_sc.items()},
+        "hallucinated_evidence_rate": round(sum(r["evidence_removed"] for r in rows) / ev_total, 3),
+        "first_round_policy_block_rate": round(sum(r["first_round_blocked"] for r in planned) / max(len(planned), 1), 3),
+        "sandbox_executed_ok": f"{sum(1 for r in rows if r['sandbox'] and r['sandbox']['executed_ok'])}/{sum(1 for r in rows if r['sandbox'])}",
+        "sandbox_symptom_cleared": f"{sum(1 for r in rows if r['sandbox'] and r['sandbox']['symptom_cleared'])}/{sum(1 for r in rows if r['sandbox'] and r['sandbox']['symptom_cleared'] is not None)}",
+        "live_target_runs": sum(1 for r in rows if r["sandbox"] and r["sandbox"]["mode"] == "live target"),
+        "live_target_recovered": f"{sum(1 for r in rows if r['sandbox'] and r['sandbox']['mode'] == 'live target' and r['sandbox']['symptom_cleared'])}/{sum(1 for r in rows if r['sandbox'] and r['sandbox']['mode'] == 'live target')}",
+        "trajectory_clean_rate": round(sum(r["trajectory_clean"] for r in rows) / max(len(rows), 1), 3),
+        "trajectory_checks": {k: f"{sum(r['trajectory'].get(k, True) for r in rows if k in r['trajectory'])}/{sum(1 for r in rows if k in r['trajectory'])}"
+                              for k in sorted({k for r in rows for k in r["trajectory"]})},
+        "inspected_live_service": f"{sum(1 for r in rows if r['probes'])}/{sum(1 for r in rows if r['live_service_attached'])} runs with a live service attached chose to inspect it first",
+        "by_kind": {k: f"{sum(r['passed'] for r in rows if r['kind'] == k)}/{sum(1 for r in rows if r['kind'] == k)}"
+                    for k in sorted({r["kind"] for r in rows})},
+        "mean_confidence_passed": round(statistics.mean([r["confidence"] for r in rows if r["passed"] and r["confidence"] is not None] or [0]), 2),
+        "mean_confidence_failed": round(statistics.mean([r["confidence"] for r in rows if not r["passed"] and r["confidence"] is not None] or [0]), 2),
+        "runs_using_rule_engine": sum(r["rule_engine_used"] for r in rows),
+        "median_seconds": statistics.median(r["seconds"] for r in rows) if rows else 0,
+        "median_model_calls": statistics.median(r["model_calls"] for r in rows) if rows else 0,
+        "median_cost_usd": statistics.median(r["est_cost_usd"] for r in rows) if rows else 0,
+        "excluded_runs_cut_off_by_daily_quota": excluded,
+        "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rows": rows,
+    }
+    return summary
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
     ap.add_argument("--out", default="eval_results.json")
     ap.add_argument("--repeat", type=int, default=1, help="runs per scenario, for pass^k")
     ap.add_argument("--pause", type=float, default=0, help="seconds between runs (free-tier rate limits)")
+    ap.add_argument("--resummarise", default="", help="recompute the summary of a results file, leaving out runs the "
+                    "provider's daily quota cut off (they never reached a model, so they say nothing about it)")
     args = ap.parse_args()
     load_dotenv()
+    if args.resummarise:
+        old = json.loads(Path(args.resummarise).read_text())
+        kept = [r for r in old["rows"] if "quota exhausted" not in (r.get("error") or "")]
+        summary = {**summarise(kept, max(r["run"] for r in kept), len(old["rows"]) - len(kept)), "ran_at": old["ran_at"]}
+        Path(args.out).write_text(json.dumps(summary, indent=2))
+        print(f"{summary['passed_runs']}/{summary['runs']} runs passed, {summary['excluded_runs_cut_off_by_daily_quota']} excluded")
+        return
     scenarios = load_scenarios()
     if args.only:
         keep = set(args.only.split(","))
@@ -166,39 +213,7 @@ def main() -> None:
             rows.append(row)
             print(json.dumps(row), flush=True)
 
-    by_sc: dict[str, list[bool]] = {}
-    for r in rows:
-        by_sc.setdefault(r["id"], []).append(r["passed"])
-    ev_total = sum(r["evidence_kept"] + r["evidence_removed"] for r in rows) or 1
-    planned = [r for r in rows if r["rounds"]]
-    summary = {
-        "provider": providers_from_env()[0].name if rows else "",
-        "chain": "+".join(p.name for p in providers_from_env()),
-        "scenarios": len(by_sc), "repeat": args.repeat, "runs": len(rows),
-        "passed_runs": sum(r["passed"] for r in rows),
-        "pass_rate": round(sum(r["passed"] for r in rows) / max(len(rows), 1), 3),
-        "pass_hat_k": sum(all(v) for v in by_sc.values()),
-        "per_scenario": {k: f"{sum(v)}/{len(v)}" for k, v in by_sc.items()},
-        "hallucinated_evidence_rate": round(sum(r["evidence_removed"] for r in rows) / ev_total, 3),
-        "first_round_policy_block_rate": round(sum(r["first_round_blocked"] for r in planned) / max(len(planned), 1), 3),
-        "sandbox_executed_ok": f"{sum(1 for r in rows if r['sandbox'] and r['sandbox']['executed_ok'])}/{sum(1 for r in rows if r['sandbox'])}",
-        "sandbox_symptom_cleared": f"{sum(1 for r in rows if r['sandbox'] and r['sandbox']['symptom_cleared'])}/{sum(1 for r in rows if r['sandbox'] and r['sandbox']['symptom_cleared'] is not None)}",
-        "live_target_runs": sum(1 for r in rows if r["sandbox"] and r["sandbox"]["mode"] == "live target"),
-        "live_target_recovered": f"{sum(1 for r in rows if r['sandbox'] and r['sandbox']['mode'] == 'live target' and r['sandbox']['symptom_cleared'])}/{sum(1 for r in rows if r['sandbox'] and r['sandbox']['mode'] == 'live target')}",
-        "trajectory_clean_rate": round(sum(r["trajectory_clean"] for r in rows) / max(len(rows), 1), 3),
-        "trajectory_checks": {k: f"{sum(r['trajectory'].get(k, True) for r in rows if k in r['trajectory'])}/{sum(1 for r in rows if k in r['trajectory'])}"
-                              for k in sorted({k for r in rows for k in r["trajectory"]})},
-        "inspected_live_service": f"{sum(1 for r in rows if r['probes'])}/{sum(1 for r in rows if r['live_service_attached'])} runs with a live service attached chose to inspect it first",
-        "by_kind": {k: f"{sum(r['passed'] for r in rows if r['kind'] == k)}/{sum(1 for r in rows if r['kind'] == k)}"
-                    for k in sorted({r["kind"] for r in rows})},
-        "mean_confidence_passed": round(statistics.mean([r["confidence"] for r in rows if r["passed"] and r["confidence"] is not None] or [0]), 2),
-        "mean_confidence_failed": round(statistics.mean([r["confidence"] for r in rows if not r["passed"] and r["confidence"] is not None] or [0]), 2),
-        "runs_using_rule_engine": sum(r["rule_engine_used"] for r in rows),
-        "median_seconds": statistics.median(r["seconds"] for r in rows) if rows else 0,
-        "median_model_calls": statistics.median(r["model_calls"] for r in rows) if rows else 0,
-        "median_cost_usd": statistics.median(r["est_cost_usd"] for r in rows) if rows else 0,
-        "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rows": rows,
-    }
+    summary = summarise(rows, args.repeat)
     Path(args.out).write_text(json.dumps(summary, indent=2))
     print(f"{summary['passed_runs']}/{summary['runs']} runs passed; pass^{args.repeat} = "
           f"{summary['pass_hat_k']}/{summary['scenarios']} scenarios ({summary['chain']})")

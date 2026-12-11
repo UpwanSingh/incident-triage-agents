@@ -165,3 +165,14 @@ the load test, and a read of the rubric, resources page and recent winning incid
 |---|---|---|
 | Real-world utility | Live target: sample incidents run against a real HTTP service that is really broken with the incident's fault; health goes from 503 to 200, wrong fixes leave it down, a failed step restores real state | Shipped |
 | Demo clarity | 3 AM hook and "why it is different" table at the top of the README, Devpost text and landing page; one-line overview diagram | Shipped |
+
+## Added on 11 Dec (after the audit)
+
+| Area | What shipped |
+|---|---|
+| Agents | Read-only investigation of the live service (enforced in code), competing hypotheses, stated confidence, a low-confidence policy rule |
+| Retrieval | Hybrid BM25 and embedding search with keyword fallback; a team's own runbooks |
+| Execution | Break-it endpoint and button, watch window after the fix, Slack incident card (off until configured) |
+| Evaluation | 30 scenarios with 10 injection variants, path scoring, live-service recovery, CI eval gate; two guards added from what the eval found |
+| Security | OWASP agentic top 10 mapping with open gaps, hash-chained audit log with a verify endpoint |
+| UI | Status banner, pipeline graph, tabs, health chart, guided tour, phone layout, keyboard focus, reduced motion |

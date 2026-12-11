@@ -27,9 +27,12 @@ TITLE = (Path(__file__).parent / "title.html").resolve().as_uri()
 FAST = 4.0
 THREADS = os.environ.get("ENCODE_THREADS", "2")  # keep the encode gentle on a laptop
 # closing card: numbers from eval_results_v3.json and the test suite
-WRAP_HEAD = "TBD"
-WRAP_LINE = "TBD"
-WRAP_SAY = "TBD"
+DRY = "--dry" in __import__("sys").argv  # walk every scene without capturing or encoding, to check the script still matches the page
+WRAP_HEAD = "56 of 60 real-model runs pass"
+WRAP_LINE = "18 of 18 broken services recovered · 10 injection variants · OWASP agentic map · audit log · MCP · 63 tests · CI"
+WRAP_SAY = ("Every decision and action goes into a tamper evident audit log, and other agents can call the team over M C P, with no way past the human. "
+            "Sixty three offline tests inject these failures. On the real model, thirty scenarios passed fifty six of sixty runs, "
+            "and the approved plan brought the broken service back eighteen times out of eighteen. Try it live, with the link below.")
 
 OVERLAY_JS = r"""
 (() => {
@@ -127,7 +130,8 @@ def main() -> None:
             cdp.send("Page.screencastFrameAck", {"sessionId": ev["sessionId"]})
 
         cdp.on("Page.screencastFrame", on_frame)
-        cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 92, "maxWidth": 3840, "maxHeight": 2160})
+        if not DRY:
+            cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 92, "maxWidth": 3840, "maxHeight": 2160})
         t0 = time.monotonic()
         t0_wall = time.time()
         n = 0
@@ -362,6 +366,9 @@ def main() -> None:
         scene("Models read messy logs and draft plans. Code enforces the rules. And a human makes the call. Thanks for watching.", min_s=3)
 
         end_t = now()
+        if DRY:
+            print(f"dry run ok, {end_t:.0f}s of scenes before the 4x speed-ups")
+            return
         cdp.send("Page.stopScreencast")
         ctx.close()
         browser.close()

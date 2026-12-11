@@ -25,8 +25,9 @@ maps to one line of the rubric.
 
 ## Minute 3: check the proof (innovation, scalability)
 
-- **Eval:** 30 labelled scenarios including 10 prompt-injection variants, run on the real model. Results and
-  method are in the [README](../README.md#eval-results). The same set runs on every commit as a CI gate.
+- **Eval:** 30 labelled scenarios including 10 prompt-injection variants, run on the real model: 56 of 60 runs
+  passed, the broken service recovered in 18 of 18, and all four failures are explained in the
+  [README](../README.md#eval-results). The same set runs on every commit as a CI gate.
 - **Security:** [SECURITY.md](SECURITY.md) maps all ten OWASP agentic risks to a control, a file and a test,
   and lists what is still open.
 - **Audit log:** bottom left of the page, "Audit chain intact". Every human decision and executed action is
@@ -41,4 +42,4 @@ maps to one line of the rubric.
 | Architecture (35%) | [ARCHITECTURE.md](ARCHITECTURE.md): hand-written orchestrator, typed state, policy engine that overrides the model, runner interface, failure table |
 | Innovation (25%) | Agents investigate a live service and must rule out competing causes; the fix is proven by a health check, not by the model saying so; confidence below 50% forces a human page |
 | Utility and scalability (25%) | Alertmanager webhook, MCP server, Slack card, own runbooks, load test in the README, scaling path in ARCHITECTURE.md |
-| Execution and demo (15%) | The live site, the video, 60 offline tests and the eval gate in CI |
+| Execution and demo (15%) | The live site, the video, 63 offline tests and the eval gate in CI |
