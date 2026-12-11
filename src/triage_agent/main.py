@@ -296,7 +296,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
                 # A sample incident has a known fault, so it runs against a live target: a real service that is
                 # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
                 target = None
-                if fault and os.getenv("LIVE_TARGET", "1") != "0":
+                if fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0":
                     try:
                         target = LiveTarget(fault, d.simulate_failure)
                     except Exception:  # no socket or temp dir on this host: fall back to the sandbox

@@ -41,6 +41,7 @@ from .redact import redact
 from .retrieval import BM25, Doc, load_runbooks, runbook_index
 from .sandbox import fault_by_id, known_fault
 from .store import Store
+from .target import SERVICE_NAMES, LiveTarget
 
 MAX_INPUT_CHARS = 20_000
 MAX_ROUNDS = 3
@@ -130,11 +131,9 @@ class Orchestrator:
             state["custom_runbooks"] = [d.id for d in docs]
             ctx.trace("orchestrator", "custom_runbooks", ids=state["custom_runbooks"])
         fault = fault_by_id(target_scenario) if target_scenario else known_fault(lambda t: fingerprint(redact(t)[0]), inc["raw_input"])
-        if fault and os.getenv("LIVE_TARGET", "1") != "0":
+        if fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0":
             state["target_scenario"] = fault["scenario"]
             try:
-                from .target import LiveTarget
-
                 ctx.target = LiveTarget(fault)
             except Exception:  # no socket or temp dir here: the analyst simply has no tools
                 ctx.target = None
