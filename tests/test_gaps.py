@@ -265,3 +265,20 @@ def test_runner_kubectl_setting_routes_an_approved_plan_to_the_cluster(make, kub
     c.post(f"/api/incidents/{iid}/decision", json={"approve": True})
     st = orch.store.get_incident(iid)["state"]
     assert "kubectl on namespace default" in st["execution_summary"]["mode"] and calls()
+
+
+def test_of_the_contested_plans_the_one_that_acts_on_the_outage_is_kept(make):
+    n = {"i": 0}
+
+    def proposer(prompt):
+        n["i"] += 1
+        out = MOCK_HANDLERS["fix_proposer"](prompt)
+        if n["i"] != 2:  # rounds 1 and 3 only page; round 2 also rolls back
+            out["actions"] = [a for a in out["actions"] if a["action"] == "page_oncall"]
+            out["success_criteria"] = []
+        return out
+
+    orch, _ = make({**NEVER, "fix_proposer": proposer})
+    _, inc = run(orch)
+    assert inc["status"] == "awaiting_approval"
+    assert [a["action"] for a in inc["state"]["proposal"]["actions"]] == ["rollback_deploy", "page_oncall"]

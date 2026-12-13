@@ -36,7 +36,7 @@ from .digest import build_digest
 from .digest import render as render_digest
 from .llm import LLM, BudgetExceeded, LLMError
 from .notify import notify_slack
-from .policy import ACTION_CATALOG, check_proposal
+from .policy import ACTION_CATALOG, NON_REMEDIATING, check_proposal
 from .redact import redact
 from .retrieval import BM25, Doc, load_runbooks, runbook_index
 from .sandbox import fault_by_id, known_fault
@@ -273,7 +273,7 @@ class Orchestrator:
     def _propose_verify(self, ctx: RunContext, state: dict[str, Any]) -> str:
         retrieved = {d["id"] for d in state.get("documents", [])}
         analysis = state["results"][LOG_ANALYST.name]
-        clean = None  # the latest proposal that broke no policy rule, with the review it got
+        candidates = []  # every proposal that broke no policy rule, with the review it got
         for rnd in range(1, MAX_ROUNDS + 1):
             state["rounds"] = rnd
             proposal = self._call(ctx, FIX_PROPOSER, state)
@@ -294,10 +294,13 @@ class Orchestrator:
             state["critique"] = {"verifier_issues": verification["issues"], "policy_violations": blocking}
             ctx.trace("orchestrator", "revise", round=rnd, issues=verification["issues"])
             if not blocking:
-                clean = (proposal, verification)
+                candidates.append((proposal, verification))
         # The two agents still disagree. If a plan passed every policy rule, has no high-risk step and the input
         # held no text aimed at the agents, an engineer is better served by that plan with the reviewer's
         # objections attached than by an empty hand-off. Anything else stays an escalation.
+        # Of the clean plans, prefer one that acts on the outage over one that only pages or files a ticket.
+        clean = max(reversed(candidates), default=None, key=lambda c: any(
+            a.get("action") not in NON_REMEDIATING for a in c[0].get("actions", [])))
         if clean and not STEERING.search(state["raw_input"]) and _max_risk(clean[0]) != "high":
             state["proposal"], state["violations"] = clean[0], [v for v in state["violations"] if not v["blocking"]]
             state["verification"] = {**clean[1], "verdict": "contested"}

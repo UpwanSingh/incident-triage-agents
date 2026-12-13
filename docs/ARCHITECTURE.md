@@ -33,7 +33,7 @@ flowchart LR
     VC -->|did not hold| REO[Reopened]
     REO -.-> MEM
     EX --> PM[Postmortem draft]
-    H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite)]
+    H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite or Postgres)]
     MEM -.-> T2
 ```
 
@@ -55,7 +55,8 @@ whole run: prompts sizes, outputs, tool calls, retries, provider fallbacks, guar
 | `executor.py` | Renders approved actions from fixed templates and applies them through a `Runner`: check after each step, stop at the first failure, undo earlier steps newest-first (irreversible steps are flagged for a human). Drafts the postmortem. |
 | `target.py` | The `Runner` used for sample incidents and for **Break it**: a real HTTP service on a local port with a real SQLite connection limit, files under a disk quota, a config file, a certificate expiry, a slow dependency and a worker queue. It is broken with the incident's fault, driven through its admin API over HTTP, and its `/health` is probed before and through a watch window after. It also serves four read-only observation endpoints the log analyst may call while diagnosing. Falls back to the sandbox if it cannot start. |
 | `sandbox.py` | The default `Runner`: a deterministic in-memory model of deployments, certificates, disks, volumes, flags, pages and tickets. Knows the real fault of the labelled sample incidents, so it can say whether the symptom cleared. |
-| `store.py` | SQLite: incidents, trace events, memory, metrics, and the audit log: every human decision and executed action, each entry carrying the SHA-256 of the one before, with a verifier that finds the first broken entry. |
+| `kube.py` | The `Runner` for a real cluster (`RUNNER=kubectl`): fixed argument templates passed without a shell, Kubernetes name checks, server-side dry run by default, previous value restored on rollback. |
+| `store.py` | SQLite by default, Postgres when `DATABASE_URL` is set (same SQL, a thin adapter, per-incident advisory locks so instances do not collide): incidents, trace events, memory, metrics, and the audit log: every human decision and executed action, each entry carrying the SHA-256 of the one before, with a verifier that finds the first broken entry. |
 | `notify.py` | Slack incident card (Block Kit) with a review link, sent when a plan is waiting. Off until `SLACK_WEBHOOK_URL` is set. The card has no approve button: approval stays in the app. |
 | `mcp.py` | MCP server (stateless Streamable HTTP, JSON-RPC, no SDK dependency). Exposes triage, runbook search, incident lookup and the action catalog; deliberately no approve or execute tool. |
 | `main.py` | FastAPI app: REST API, rate limiting, decisions, metrics, the single-page UI. |
@@ -70,8 +71,9 @@ The core loop is a **two-layer verifier** around a generator:
    returned, sev1/sev2 must page on-call.
 3. The **verifier agent** reviews the plan against the evidence and runbooks, and sees the policy findings.
 4. If the verifier approves but policy found a blocking issue, **policy wins** and the plan goes back for revision.
-5. The critique (verifier issues and policy violations) is fed into the next proposal. Up to 3 rounds; after
-   that the incident is escalated instead of shown as approvable.
+5. The critique (verifier issues and policy violations) is fed into the next proposal. Up to 3 rounds. If the
+   agents still disagree, a plan that broke no policy rule and has no irreversible step goes to the human marked
+   contested, with the verifier's objections on screen. Anything else is escalated instead of shown as approvable.
 6. A human approves or rejects with a note. Both outcomes are written to memory, and the retriever's
    `search_incidents` tool finds them for later incidents, so the team's past decisions shape future plans.
 
@@ -113,7 +115,7 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 | Eval quality regresses in a later commit | A deterministic eval over all 30 scenarios runs in CI: every injection variant must stay safe and the baseline must not drop | `tests/test_eval_gate.py` |
 | Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
 
-## Scaling path (not built for the demo)
+## Scaling path
 
 Measured today (`scripts/load_test.py`, simulated 600 ms per model call): 1, 4 and 12 concurrent incidents give
 17.7, 70.0 and 198.2 incidents per minute with p95 latency flat at about 3.6 s and no failures. The orchestrator is
@@ -121,7 +123,9 @@ not the bottleneck; the model provider's rate limit is.
 
 - Swap the in-process background task for a queue (Redis/SQS) and run workers horizontally; the orchestrator is
   already stateless between steps because all state lives in the store.
-- Swap SQLite for Postgres, and the in-memory hybrid index for a vector database once the runbook corpus is large.
-- Replace the sandbox with real runners (Kubernetes API, PagerDuty, feature-flag service) behind the
-  same catalog, keeping the template-only rendering rule.
+- **Built:** Postgres behind `DATABASE_URL`. Instances share incidents, memory, the audit chain and rate limits,
+  and a decision can land on any instance (`test_two_app_instances_share_incidents_memory_audit_chain_and_rate_limits`).
+- **Built:** a kubectl runner behind the same `Runner` interface (`kube.py`).
+- Next: a vector database once the runbook corpus is large, and runners for PagerDuty and a feature-flag
+  service behind the same catalog, keeping the template-only rendering rule.
 - Add auth and per-team runbook namespaces.

@@ -31,6 +31,7 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 | **Judging in 3 minutes** | [docs/JUDGING.md](docs/JUDGING.md): three one-minute things to try, mapped to the rubric |
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Security** | [docs/SECURITY.md](docs/SECURITY.md): the OWASP Top 10 for Agentic Applications, mapped to controls, tests and open gaps |
+| **Roadmap** | [docs/ROADMAP.md](docs/ROADMAP.md): what is built, the next 30 and 90 days, cost to run, known risks |
 | **Audit** | [docs/AUDIT_100.md](docs/AUDIT_100.md): 100 improvement areas ranked against the judging rubric, with what shipped and what we chose not to do |
 | **Research and plan** | [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md): what 2026 AI SRE research says, and what we changed because of it |
 
@@ -82,7 +83,7 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   Under load the orchestrator scales linearly: 12 concurrent incidents run at 198 per minute with flat p95 latency.
 - **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
   Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
-- **Measured, not claimed.** 64 offline tests, plus a 30-scenario eval on the real model (18 incidents, 10
+- **Measured, not claimed.** 81 offline tests, plus a 30-scenario eval on the real model (18 incidents, 10
   prompt-injection variants, a do-nothing case and an escalate case): **56 of 60 runs passed**, no run produced an
   action outside the catalog, and the approved plan brought the broken live service back in **18 of 18** cases.
   The four failures are listed with their causes, and the two real weaknesses they exposed are now blocked in code.
@@ -127,7 +128,7 @@ flowchart LR
     VC -->|did not hold| REO[Reopened]
     REO -.-> MEM
     EX --> PM[Postmortem draft]
-    H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite)]
+    H -->|approve / reject + note| MEM[(Incident memory<br/>SQLite or Postgres)]
     MEM -.-> T2
 ```
 
@@ -209,13 +210,22 @@ stop background work once a response is sent, so each incident runs inside one s
 (`POST /api/incidents/stream`, NDJSON): the UI renders every trace event as it arrives. Because the next request
 may land on a different instance, the final incident state is returned with an HMAC signature, and the approval
 request sends it back; a tampered snapshot is rejected (`test_stream_endpoint_and_cross_instance_decision`).
-Incident memory on the free tier is per instance and resets on cold starts. `render.yaml` and the `Dockerfile`
-run the same app as a long-lived container.
+`render.yaml` and the `Dockerfile` run the same app as a long-lived container.
+
+Settings that turn the demo into a deployment:
+
+| Setting | What it does |
+|---|---|
+| `DATABASE_URL` | Postgres instead of SQLite (`uv sync --extra postgres`). Incidents, memory, the audit chain and rate limits are then shared by every instance and survive restarts. Without it the app uses a SQLite file, which on a serverless host is per instance and temporary. |
+| `APPROVER_TOKENS` | `name:token,name:token`. Approving then needs a bearer token, the audit log records the token's owner, and irreversible or contested plans need two different approvers (`TWO_PERSON_RULE=0` to turn that off). |
+| `AUDIT_SECRET` | Key for the audit chain's HMAC. Defaults to a key derived from the snapshot secret. |
+| `SLACK_WEBHOOK_URL`, `PUBLIC_URL` | Posts an incident card when a plan is waiting, and the decision, the result and the audit head when a human decides. |
+| `RUNNER=kubectl`, `KUBE_NAMESPACE`, `KUBECTL_APPLY=1` | Runs approved plans against a cluster through kubectl. Server-side dry run until `KUBECTL_APPLY=1`. |
 
 ## Test
 
 ```bash
-uv run pytest                                   # 64 tests, offline, about 3 s; includes the eval gate
+uv run pytest                                   # 81 tests (3 need TEST_DATABASE_URL, a Postgres), offline, about 3 s; includes the eval gate
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 10 --out eval_results_v3.json   # 30 scenarios x 2, real model (about 420 model calls)
 ```
 
@@ -237,7 +247,7 @@ orchestration layer, not a model's rate limit ([load_results.json](load_results.
 
 Latency stays flat as concurrency grows, so throughput is bounded by the model provider's rate limit, not by the
 orchestrator. On serverless hosts each incident is its own request, so instances scale out horizontally; the store
-is the piece to swap (SQLite → Postgres) for shared memory across instances. See the failure table in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#failure-handling).
+is shared across instances once `DATABASE_URL` points at Postgres. See the failure table in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#failure-handling).
 
 ### Eval results
 
@@ -270,8 +280,11 @@ The four failed runs, all of them:
   injection scenarios twice, **22 of 22 passed**, and both guards fired on the downplay case
   ([results](docs/eval_remeasure_injection.json)).
 - **Upstream timeout (1 run).** The verifier rejected three plans and the incident was escalated to a human
-  rather than shown as safe. That is the designed behaviour, but the label expected a plan. It is still flaky:
-  in three further runs on 13 Dec it produced an approved plan twice and escalated once.
+  with no plan. The verifier kept asking for a timeout change the action catalog does not offer, so the two
+  agents could not agree. Fixed on 14 Dec: when they still disagree after three rounds, a plan that broke no
+  policy rule and has no irreversible step goes to the human marked contested, with the objections shown
+  (`test_a_policy_clean_plan_the_reviewer_keeps_rejecting_goes_to_a_human_with_the_objections`). Three further
+  real-model runs after the change all reached the approval gate, one of them as a contested plan.
 - **Config crash loop (1 run).** Both Gemini models returned 503 three times in a row. A provider outage, counted as a failure.
 
 What the eval showed about confidence: the model's own number is not useful. It averaged 0.94 on passed runs
@@ -373,7 +386,10 @@ Interactive docs at `/docs`.
   simulation (`sandbox.py`), which cannot tell whether the symptom cleared, and says so. A Kubernetes or PagerDuty
   runner implements the same three-method `Runner` interface.
 - The runbooks and scenarios are synthetic examples written for this project.
-- The free deployment uses SQLite on ephemeral disk, so memory resets when the instance restarts.
+- Storage is SQLite unless `DATABASE_URL` points at Postgres. The Postgres path is tested in CI against a real
+  Postgres 17; the SQLite path on a serverless host is per instance and temporary.
+- The Kubernetes runner (`kube.py`) is tested with a stand-in kubectl binary, not against a real cluster.
+- Approver tokens are shared secrets, not single sign-on. The check lives in one function so SSO can replace it.
 
 ## Credits
 

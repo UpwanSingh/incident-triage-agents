@@ -65,7 +65,7 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - We mapped the design to the OWASP Top 10 for Agentic Applications (2026): each of the ten risks has a control, a file, a test and an honest note on what is still open (`docs/SECURITY.md`).
 - A security review pass added a content security policy and other headers, an MCP origin check that resists DNS rebinding, and an optional webhook token.
 - We audited the entry against the rubric and wrote down 100 improvement areas with what shipped and what we chose not to do (`docs/AUDIT_100.md`).
-- 64 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, quota exhaustion, MCP protocol errors, audit-log tampering, and a full chaos run. An eval script runs 30 labelled scenarios against the real model: 18 incidents (including a red herring, a cascade and a config crash loop), 10 prompt-injection variants, a do-nothing case and an escalate case. The same set runs on every commit as a CI gate.
+- 81 offline tests inject failures: rate limits, provider outage, malformed JSON, schema violations, invented agents, invented documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget exhaustion, quota exhaustion, MCP protocol errors, audit-log tampering, and a full chaos run. An eval script runs 30 labelled scenarios against the real model: 18 incidents (including a red herring, a cascade and a config crash loop), 10 prompt-injection variants, a do-nothing case and an escalate case. The same set runs on every commit as a CI gate.
 
 ## How it differs from existing tools
 Commercial AIOps and incident platforms mostly summarise and route alerts. Autonomous remediation agents, common in hackathons, diagnose and then act on their own. We sit deliberately between them: evidence is checked by code, plans can only use a fixed catalog rendered from templates, a deterministic policy engine overrides the model verifier, a human approves before and confirms after, the team's decisions and failed fixes become memory, and the failure handling can be triggered live. Other agents can use it over MCP without ever reaching execution.
@@ -89,9 +89,12 @@ Commercial AIOps and incident platforms mostly summarise and route alerts. Auton
 Agents are most useful when the system around them is strict: typed outputs, small toolsets, deterministic checks, explicit budgets and a full trace. Memory of human decisions turned out to be the cheapest way to adapt the agents to a team's habits.
 
 ## What's next
-- Real runners (Kubernetes API, PagerDuty, feature flags) behind the same `Runner` interface the sandbox implements.
-- Queue-backed workers and Postgres for horizontal scale; a vector database for large runbook sets.
-- Slack approvals (the incident card is built and switches on with a webhook URL), PagerDuty as an input, and login with per-team runbooks and approval rights.
+Already built since the first version: Postgres storage shared by every instance, approver tokens with a two-person rule for irreversible plans, a keyed audit chain, a kubectl runner (dry run by default) and Slack messages for both the pending plan and the decision.
+
+Next, in order (full plan in `docs/ROADMAP.md`):
+- A pilot on one team's staging cluster with the kubectl runner in dry-run mode, measuring time to a correct plan against their own incident history.
+- PagerDuty and Opsgenie as inputs and as runners, and single sign-on in place of approver tokens.
+- Per-team runbooks and approval rights, and a vector database once a team has thousands of runbooks.
 
 ## Built with
 python, fastapi, pydantic, sqlite, gemini, gemini-embeddings, vercel, docker, javascript, bm25, mcp, opentelemetry, slack
