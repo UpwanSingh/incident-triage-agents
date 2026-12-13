@@ -86,6 +86,7 @@ class _Pg:
     def _open(self) -> None:
         self._conn = self._psycopg.connect(
             self._dsn, autocommit=True, connect_timeout=10,
+            prepare_threshold=None,  # hosted Postgres sits behind a pooler, which cannot keep prepared statements
             row_factory=lambda cur: (lambda vals, names=[c.name for c in cur.description or []]: _Row(zip(names, vals))))
         self._used = time.monotonic()
 
