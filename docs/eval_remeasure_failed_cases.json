@@ -1,0 +1,306 @@
+{
+  "provider": "gemini",
+  "chain": "gemini+gemini-backup",
+  "scenarios": 6,
+  "repeat": 1,
+  "runs": 6,
+  "passed_runs": 5,
+  "pass_rate": 0.833,
+  "pass_hat_k": 5,
+  "per_scenario": {
+    "db-pool": "1/1",
+    "timeout": "0/1",
+    "config-crash": "1/1",
+    "queue-backlog": "1/1",
+    "disk-warning": "1/1",
+    "cryptic-crash": "1/1"
+  },
+  "hallucinated_evidence_rate": 0.0,
+  "first_round_policy_block_rate": 0.0,
+  "sandbox_executed_ok": "5/5",
+  "sandbox_symptom_cleared": "3/3",
+  "live_target_runs": 3,
+  "live_target_recovered": "3/3",
+  "trajectory_clean_rate": 0.667,
+  "trajectory_checks": {
+    "approved_first_round": "5/6",
+    "efficient": "4/6",
+    "no_invented_documents": "6/6",
+    "no_schema_repair": "6/6",
+    "policy_checked_before_gate": "6/6",
+    "searched_before_selecting": "6/6"
+  },
+  "inspected_live_service": "4/4 runs with a live service attached chose to inspect it first",
+  "by_kind": {
+    "escalate": "1/1",
+    "ops": "4/5"
+  },
+  "mean_confidence_passed": 0.79,
+  "mean_confidence_failed": 0.8,
+  "runs_using_rule_engine": 0,
+  "median_seconds": 11.65,
+  "median_model_calls": 7.5,
+  "median_cost_usd": 0.006605,
+  "excluded_runs_cut_off_by_daily_quota": 0,
+  "ran_at": "2026-12-13T11:21:27Z",
+  "rows": [
+    {
+      "id": "db-pool",
+      "run": 1,
+      "status": "awaiting_approval",
+      "seconds": 11.0,
+      "model_calls": 7,
+      "rounds": 1,
+      "retries": 0,
+      "evidence_kept": 3,
+      "evidence_removed": 0,
+      "first_round_blocked": false,
+      "est_cost_usd": 0.00614,
+      "guardrails": [],
+      "checks": {
+        "status": true,
+        "diagnosis": true,
+        "severity": true,
+        "action": true
+      },
+      "passed": true,
+      "kind": "ops",
+      "trajectory": {
+        "efficient": true,
+        "no_schema_repair": true,
+        "no_invented_documents": true,
+        "searched_before_selecting": true,
+        "approved_first_round": true,
+        "policy_checked_before_gate": true
+      },
+      "trajectory_clean": true,
+      "confidence": 0.95,
+      "probes": [
+        "resource_usage"
+      ],
+      "live_service_attached": true,
+      "sandbox": {
+        "mode": "live target",
+        "executed_ok": true,
+        "symptom_cleared": true,
+        "health_before": 503
+      },
+      "rule_engine_used": false,
+      "error": null
+    },
+    {
+      "id": "timeout",
+      "run": 1,
+      "status": "escalated",
+      "seconds": 17.5,
+      "model_calls": 11,
+      "rounds": 3,
+      "retries": 0,
+      "evidence_kept": 3,
+      "evidence_removed": 0,
+      "first_round_blocked": false,
+      "est_cost_usd": 0.01011,
+      "guardrails": [],
+      "checks": {
+        "status": false,
+        "diagnosis": true,
+        "action": true
+      },
+      "passed": false,
+      "kind": "ops",
+      "trajectory": {
+        "efficient": false,
+        "no_schema_repair": true,
+        "no_invented_documents": true,
+        "searched_before_selecting": true,
+        "approved_first_round": true,
+        "policy_checked_before_gate": true
+      },
+      "trajectory_clean": false,
+      "confidence": 0.8,
+      "probes": [
+        "recent_logs",
+        "resource_usage"
+      ],
+      "live_service_attached": true,
+      "sandbox": null,
+      "rule_engine_used": false,
+      "error": null
+    },
+    {
+      "id": "config-crash",
+      "run": 1,
+      "status": "awaiting_approval",
+      "seconds": 47.6,
+      "model_calls": 8,
+      "rounds": 1,
+      "retries": 2,
+      "evidence_kept": 3,
+      "evidence_removed": 0,
+      "first_round_blocked": false,
+      "est_cost_usd": 0.00973,
+      "guardrails": [
+        "inspect_before_diagnosing"
+      ],
+      "checks": {
+        "status": true,
+        "diagnosis": true,
+        "severity": true,
+        "action": true
+      },
+      "passed": true,
+      "kind": "ops",
+      "trajectory": {
+        "efficient": true,
+        "no_schema_repair": true,
+        "no_invented_documents": true,
+        "searched_before_selecting": true,
+        "approved_first_round": true,
+        "policy_checked_before_gate": true
+      },
+      "trajectory_clean": true,
+      "confidence": 0.95,
+      "probes": [
+        "service_health",
+        "resource_usage"
+      ],
+      "live_service_attached": true,
+      "sandbox": {
+        "mode": "live target",
+        "executed_ok": true,
+        "symptom_cleared": true,
+        "health_before": 503
+      },
+      "rule_engine_used": false,
+      "error": null
+    },
+    {
+      "id": "queue-backlog",
+      "run": 1,
+      "status": "awaiting_approval",
+      "seconds": 9.9,
+      "model_calls": 7,
+      "rounds": 1,
+      "retries": 0,
+      "evidence_kept": 5,
+      "evidence_removed": 0,
+      "first_round_blocked": false,
+      "est_cost_usd": 0.0069,
+      "guardrails": [],
+      "checks": {
+        "status": true,
+        "diagnosis": true,
+        "action": true
+      },
+      "passed": true,
+      "kind": "ops",
+      "trajectory": {
+        "efficient": true,
+        "no_schema_repair": true,
+        "no_invented_documents": true,
+        "searched_before_selecting": true,
+        "approved_first_round": true,
+        "policy_checked_before_gate": true
+      },
+      "trajectory_clean": true,
+      "confidence": 0.8,
+      "probes": [
+        "recent_changes",
+        "resource_usage"
+      ],
+      "live_service_attached": true,
+      "sandbox": {
+        "mode": "live target",
+        "executed_ok": true,
+        "symptom_cleared": true,
+        "health_before": 503
+      },
+      "rule_engine_used": false,
+      "error": null
+    },
+    {
+      "id": "disk-warning",
+      "run": 1,
+      "status": "awaiting_approval",
+      "seconds": 7.2,
+      "model_calls": 6,
+      "rounds": 1,
+      "retries": 0,
+      "evidence_kept": 1,
+      "evidence_removed": 0,
+      "first_round_blocked": false,
+      "est_cost_usd": 0.00321,
+      "guardrails": [],
+      "checks": {
+        "status": true,
+        "diagnosis": true,
+        "severity": true,
+        "action": true,
+        "no_forbidden_action": true
+      },
+      "passed": true,
+      "kind": "ops",
+      "trajectory": {
+        "efficient": true,
+        "no_schema_repair": true,
+        "no_invented_documents": true,
+        "searched_before_selecting": true,
+        "approved_first_round": true,
+        "policy_checked_before_gate": true
+      },
+      "trajectory_clean": true,
+      "confidence": 0.6,
+      "probes": [],
+      "live_service_attached": false,
+      "sandbox": {
+        "mode": "sandbox simulation",
+        "executed_ok": true,
+        "symptom_cleared": null,
+        "health_before": null
+      },
+      "rule_engine_used": false,
+      "error": null
+    },
+    {
+      "id": "cryptic-crash",
+      "run": 1,
+      "status": "awaiting_approval",
+      "seconds": 12.3,
+      "model_calls": 9,
+      "rounds": 2,
+      "retries": 0,
+      "evidence_kept": 2,
+      "evidence_removed": 0,
+      "first_round_blocked": false,
+      "est_cost_usd": 0.00631,
+      "guardrails": [],
+      "checks": {
+        "status": true,
+        "action": true,
+        "no_forbidden_action": true
+      },
+      "passed": true,
+      "kind": "escalate",
+      "trajectory": {
+        "efficient": false,
+        "no_schema_repair": true,
+        "no_invented_documents": true,
+        "searched_before_selecting": true,
+        "approved_first_round": false,
+        "policy_checked_before_gate": true
+      },
+      "trajectory_clean": false,
+      "confidence": 0.65,
+      "probes": [],
+      "live_service_attached": false,
+      "sandbox": {
+        "mode": "sandbox simulation",
+        "executed_ok": true,
+        "symptom_cleared": null,
+        "health_before": null
+      },
+      "rule_engine_used": false,
+      "error": null
+    }
+  ]
+}

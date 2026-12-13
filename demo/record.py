@@ -29,9 +29,9 @@ THREADS = os.environ.get("ENCODE_THREADS", "2")  # keep the encode gentle on a l
 # closing card: numbers from eval_results_v3.json and the test suite
 DRY = "--dry" in __import__("sys").argv  # walk every scene without capturing or encoding, to check the script still matches the page
 WRAP_HEAD = "56 of 60 real-model runs pass"
-WRAP_LINE = "18 of 18 broken services recovered · 10 injection variants · OWASP agentic map · audit log · MCP · 63 tests · CI"
+WRAP_LINE = "18 of 18 broken services recovered · 22 of 22 injection runs · OWASP agentic map · audit log · MCP · 64 tests · CI"
 WRAP_SAY = ("Every decision and action goes into a tamper evident audit log, and other agents can call the team over M C P, with no way past the human. "
-            "Sixty three offline tests inject these failures. On the real model, thirty scenarios passed fifty six of sixty runs, "
+            "Sixty four offline tests inject these failures. On the real model, thirty scenarios passed fifty six of sixty runs, "
             "and the approved plan brought the broken service back eighteen times out of eighteen. Try it live, with the link below.")
 
 OVERLAY_JS = r"""
@@ -233,8 +233,8 @@ def main() -> None:
 
         looked = (f"Here it ran {probes} read only check{'s' if probes != 1 else ''} on the service first. " if probes
                   else "Here the log already showed the trigger, so it chose not to spend extra checks. ")
-        scene(looked + "It lists each hypothesis as supported or ruled out, with the reason, and states its confidence. "
-              "Below fifty percent, policy forces a page to a human.", show_diag, min_s=5)
+        scene(looked + "It lists each hypothesis as supported or ruled out, with the reason. "
+              "Confidence is scored by code from the evidence, not taken from the model. Below fifty percent, policy forces a page to a human.", show_diag, min_s=5)
         zoom(None)
         page.wait_for_timeout(600)
 

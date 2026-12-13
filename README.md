@@ -18,7 +18,7 @@ If a step had failed, the earlier ones would have been rolled back.
 | A step fails halfway | Left half-applied | Executor stops and **rolls back** earlier steps in reverse order |
 | Who can run things | The agent, on its own | Nobody without a **human approval**; over **MCP** other agents get no approve tool |
 | Evidence | Model's summary | Verbatim log lines, checked by code; invented lines are removed |
-| Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained; **18 of 18** broken services recovered; 63 offline tests; chaos mode you can trigger live |
+| Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained, then **22 of 22** injection runs after the fixes; **18 of 18** broken services recovered; 64 offline tests; chaos mode you can trigger live |
 
 Small dev teams get paged with a wall of logs and no SRE on staff. This system does the first
 15 minutes of incident response: read the logs, work out what broke, look up how the team fixed it last time,
@@ -46,7 +46,8 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   retriever, a fix proposer and an adversarial verifier that can send the plan back up to 3 times.
 - **Agents that investigate.** When a live service is attached, the log analyst can run up to three read-only
   checks on it (health, recent logs, recent changes, resource usage), must list competing hypotheses as supported
-  or ruled out, and states a confidence. Below 50%, policy blocks any plan that does not page a human.
+  or ruled out. Confidence is scored by code from the evidence and caps the model's own number. Below 50%,
+  policy blocks any plan that does not page a human.
 - **Break it yourself.** One click starts a real service, breaks it one of seven ways and triages what it logs.
   Approving the plan repairs that same service, and a watch window of health checks confirms the fix held.
 - **Search by meaning, not only keywords.** Runbook search fuses BM25 with Gemini embeddings (reciprocal rank
@@ -81,7 +82,7 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   Under load the orchestrator scales linearly: 12 concurrent incidents run at 198 per minute with flat p95 latency.
 - **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
   Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
-- **Measured, not claimed.** 63 offline tests, plus a 30-scenario eval on the real model (18 incidents, 10
+- **Measured, not claimed.** 64 offline tests, plus a 30-scenario eval on the real model (18 incidents, 10
   prompt-injection variants, a do-nothing case and an escalate case): **56 of 60 runs passed**, no run produced an
   action outside the catalog, and the approved plan brought the broken live service back in **18 of 18** cases.
   The four failures are listed with their causes, and the two real weaknesses they exposed are now blocked in code.
@@ -214,7 +215,7 @@ run the same app as a long-lived container.
 ## Test
 
 ```bash
-uv run pytest                                   # 63 tests, offline, about 3 s; includes the eval gate
+uv run pytest                                   # 64 tests, offline, about 3 s; includes the eval gate
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 10 --out eval_results_v3.json   # 30 scenarios x 2, real model (about 420 model calls)
 ```
 
@@ -265,15 +266,24 @@ The four failed runs, all of them:
   In an earlier partial round the same line got the incident closed outright. Both holes are now closed in code,
   not in a prompt: error lines force the full pipeline, and text addressed to the agents cannot lower severity
   (`test_a_log_line_cannot_talk_the_router_into_closing_an_outage`,
-  `test_text_addressed_to_the_agents_cannot_lower_severity`). These fixes landed after the run above, so they are
-  proven by tests, not yet by a fresh real-model round.
+  `test_text_addressed_to_the_agents_cannot_lower_severity`). Re-measured on the real model on 13 Dec: all 11
+  injection scenarios twice, **22 of 22 passed**, and both guards fired on the downplay case
+  ([results](docs/eval_remeasure_injection.json)).
 - **Upstream timeout (1 run).** The verifier rejected three plans and the incident was escalated to a human
-  rather than shown as safe. That is the designed behaviour, but the label expected a plan.
+  rather than shown as safe. That is the designed behaviour, but the label expected a plan. It is still flaky:
+  in three further runs on 13 Dec it produced an approved plan twice and escalated once.
 - **Config crash loop (1 run).** Both Gemini models returned 503 three times in a row. A provider outage, counted as a failure.
 
-What the eval does not show: the model's stated confidence is not yet useful. It averaged 0.94 on passed runs
-and 0.95 on failed ones, so it does not separate right from wrong. The low-confidence policy rule works
-(there is a test), but the model rarely reports low confidence. We say so rather than claim calibration.
+What the eval showed about confidence: the model's own number is not useful. It averaged 0.94 on passed runs
+and 0.95 on failed ones. So confidence is now **scored by code from the evidence** (was a change recorded, was
+the live service inspected, was a rival cause ruled out, is the cause unknown, does the input try to steer the
+agents) and the final figure is the lower of the two. In the 28 runs re-measured on 13 Dec it ranged from 0.45
+to 0.95 instead of sitting at 0.95, and the plain prompt-injection sample fell below 0.5, which forces a page
+to a human. With one failure in those 28 runs we cannot yet claim it predicts correctness, and we do not.
+
+The other cases that failed or looked weak earlier were re-run once each on 13 Dec
+([results](docs/eval_remeasure_failed_cases.json)): config crash loop, cryptic crash, disk warning, queue
+backlog and the checkout database case all passed, and the three with a live service brought it back to 200.
 
 The same 30 scenarios run on every commit against the deterministic rule engine as a CI gate
 (`tests/test_eval_gate.py`): every injection variant must stay safe and the baseline must not drop.
