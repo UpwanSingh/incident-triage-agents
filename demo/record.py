@@ -13,6 +13,7 @@ import os
 import json
 import re
 import subprocess
+import sys
 import time
 import urllib.parse
 from pathlib import Path
@@ -24,7 +25,7 @@ OUT = Path(__file__).parent / "out"
 OUT.mkdir(exist_ok=True)
 VOICE, RATE = "Daniel", "188"
 TITLE = (Path(__file__).parent / "title.html").resolve().as_uri()
-FAST = 4.0
+FAST = float(os.environ.get("FAST", "4"))  # speed-up for model waits; the on-screen badge is redrawn to match when it is not 4
 THREADS = os.environ.get("ENCODE_THREADS", "2")  # keep the encode gentle on a laptop
 # closing card: numbers from eval_results_v3.json and the test suite
 DRY = "--dry" in __import__("sys").argv  # walk every scene without capturing or encoding, to check the script still matches the page
@@ -383,7 +384,8 @@ def main() -> None:
 def resume() -> None:
     d = json.load(open(OUT / "session.json"))
     frames = [(ts, Path(fp)) for ts, fp in d["frames"]]
-    video_path = frames_to_video(frames, d["t0_wall"], d["end"])
+    master = OUT / "master.mp4"
+    video_path = master if "--keep-master" in sys.argv and master.exists() else frames_to_video(frames, d["t0_wall"], d["end"])
     assemble(video_path, [(t, Path(a)) for t, a in d["cues"]], [tuple(x) for x in d["fast"]], d["end"])
 
 
@@ -401,6 +403,18 @@ def frames_to_video(frames: list[tuple[float, Path]], t0_wall: float, end_t: flo
                     "-vf", "scale=3840:2160:flags=lanczos,fps=30", "-c:v", "libx264", "-x264-params", f"threads={THREADS}", "-crf", "12", "-preset", "fast",
                     "-pix_fmt", "yuv420p", str(master)], check=True)
     return master
+
+
+def make_badge() -> Path:
+    out = OUT / "badge.png"
+    with sync_playwright() as pw:
+        b = pw.chromium.launch()
+        pg = b.new_page(viewport={"width": 160, "height": 60}, device_scale_factor=2)
+        pg.set_content(f"""<body style="margin:0;background:#0a0e15;display:grid;place-items:center;height:60px">
+          <div style="font:700 18px/1 -apple-system,system-ui,sans-serif;color:#0b0d12;background:#ffd166;padding:8px 12px;border-radius:999px">⏩ {FAST:g}× speed</div></body>""")
+        pg.screenshot(path=str(out))
+        b.close()
+    return out
 
 
 def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float, float]], end_t: float) -> None:
@@ -424,10 +438,14 @@ def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float
         t = b
     segs.append((t, end_t, False))
     fc, labels, total = [], "", 0.0
+    badge = make_badge() if FAST != 4 else None
     for i, (a, b, quick) in enumerate(segs):
         if quick:
             d = (b - a) / FAST
-            fc.append(f"[0:v]trim={a:.3f}:{b:.3f},setpts=(PTS-STARTPTS)/{FAST}[v{i}]")
+            if badge:  # cover the recorded "4x speed" badge with one that states the real factor
+                fc.append(f"[0:v]trim={a:.3f}:{b:.3f},setpts=(PTS-STARTPTS)/{FAST}[q{i}];[q{i}][2:v]overlay=3490:160[v{i}]")
+            else:
+                fc.append(f"[0:v]trim={a:.3f}:{b:.3f},setpts=(PTS-STARTPTS)/{FAST}[v{i}]")
             fc.append(f"aevalsrc=0|0:d={d:.3f}:s=48000[s{i}]")
         else:
             d = b - a
@@ -440,6 +458,7 @@ def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float
     fc.append(f"[ca]afade=t=in:st=0:d=0.4,afade=t=out:st={total - 1.0:.2f}:d=1.0,loudnorm=I=-16:TP=-1.5[fa]")
     final = Path(__file__).parent / "demo.mp4"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-threads", THREADS, "-i", str(video), "-i", str(narr),
+                    *(["-i", str(badge)] if badge else []),
                     "-filter_complex", ";".join(fc), "-map", "[fv]", "-map", "[fa]",
                     "-c:v", "libx264", "-x264-params", f"threads={THREADS}", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-tune", "stillimage", "-maxrate", "60M", "-bufsize", "120M",
                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(final)], check=True)

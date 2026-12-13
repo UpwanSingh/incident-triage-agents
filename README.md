@@ -36,9 +36,9 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 
 Built for the Zyrelyx Global AI Hackathon, December 2026.
 
-![A real Gemini run with Chaos mode on: three injected faults recovered, the agent timeline with tokens and cost, the diagnosis and the plan waiting for approval](docs/screenshot.png)
+![A real Gemini run after you click Break it: the evidence package, the read-only checks the analyst ran on the live service, the hypothesis it kept and the one it ruled out, and confidence scored by code](docs/screenshot.png)
 
-![After approval: each step applied to the live target over HTTP and checked, and the target's real health check going from 503 down to 200 up](docs/screenshot-live-target.png)
+![After approval: real health checks on the live service, red at 503 before the plan and green at 200 through the watch window after it, with each step applied and checked](docs/screenshot-live-target.png)
 
 ## At a glance
 
