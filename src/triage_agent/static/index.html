@@ -32,7 +32,7 @@
   section.panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; min-width:0; }
   h2 { font-size:11px; margin:0 0 10px; color:var(--muted); text-transform:uppercase; letter-spacing:.09em; font-weight:600; }
   textarea { width:100%; min-height:150px; background:var(--ink); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px; font:12px/1.45 var(--mono); resize:vertical; }
-  input[type=text] { width:100%; background:var(--ink); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; }
+  input[type=text], input[type=password] { width:100%; background:var(--ink); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; }
   button { background:var(--accent); color:var(--accent-ink); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; font:600 13px var(--sans); }
   button:hover { filter:brightness(1.08); } button:disabled { opacity:.5; cursor:default; }
   button.ghost { background:transparent; color:var(--text); border:1px solid var(--line2); font-weight:500; }
@@ -201,10 +201,17 @@ let current = null, timer = null, tab = 'diagnosis', userTab = false, pendingTar
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const api = (p, o) => fetch(p, o).then(async r => { if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status); return r.json(); });
-const post = (p, body) => api(p, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)});
+const post = (p, body, extra) => api(p, {method:'POST', headers:{'content-type':'application/json', ...(extra||{})}, body: JSON.stringify(body)});
+let HEALTH = {};
+const who = () => { const name = $('who')?.value.trim() || store.get('who', ''); store.set('who', name);
+  const tok = $('tok')?.value || sessionStorage.getItem('tok') || ''; if (tok) sessionStorage.setItem('tok', tok);
+  return {name, headers: tok ? {authorization: 'Bearer ' + tok} : {}}; };
+const whoFields = () => `<div class="row" style="margin:0 0 8px"><input type="text" id="who" style="flex:1" maxlength="80" placeholder="Your name (goes in the audit log)" aria-label="Your name" value="${esc(store.get('who', ''))}">
+  ${HEALTH.approval === 'token' ? `<input type="password" id="tok" style="flex:1" placeholder="Approver token" aria-label="Approver token" autocomplete="off" value="${esc(sessionStorage.getItem('tok') || '')}">` : ''}</div>`;
 const store = { get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
 
 api('/api/health').then(h => {
+  HEALTH = h;
   const mock = h.provider === 'mock';
   $('provider').textContent = mock ? 'offline mock: rule-based, no model' : 'model: ' + h.provider;
   if (mock) $('provider').classList.add('mock');
@@ -352,7 +359,7 @@ function renderDetail(inc) {
     ${a ? `<span class="sev ${esc(a.severity)}">${esc(a.severity)}</span>` : ''}
     <div class="what"><div class="title">${a ? esc(a.service) + ': ' + esc(a.error_type) : 'Reading the incident…'}</div>
       <div class="meta"><span class="status ${stuck ? 'awaiting_approval' : inc.status}">${stuck ? 'Plan ran, but the service is still down' : STATUS_TEXT[inc.status] || inc.status}</span>
-      <span class="badge">${esc(inc.id)}</span><span class="badge">${calls} agent calls · ${dur}s</span>
+      <span class="badge">${esc(inc.id)}</span><span class="badge">${calls} agent calls · ${dur}s</span>${(s.approved_by||[]).length ? `<span class="badge">approved by ${esc(s.approved_by.join(' + '))}</span>` : ''}
       ${inc.provider === 'mock' ? '<span class="badge mock">mock run</span>' : inc.provider ? `<span class="badge">${esc(inc.provider)}</span>` : ''}
       ${inc.status !== 'running' ? '<a href="#" class="small" onclick="exportOtel(event)" title="Download this run as OpenTelemetry spans (GenAI semantic conventions)">⤓ OpenTelemetry trace</a>' : ''}</div></div>
     ${health}</div>`;
@@ -418,12 +425,15 @@ function renderDetail(inc) {
       <div class="small muted" style="margin-top:6px">Cites: ${(p.citations||[]).map(esc).join(', ') || 'nothing'}</div></div>`;
   if (v) { const viol = s.violations || [];
     P += `<div class="card"><h3>Verification <span class="muted small">policy engine + verifier · round ${s.rounds} of 3</span></h3>
-      <div>Verdict: <b style="color:${v.verdict==='approve'?'var(--good)':'var(--bad)'}">${esc(v.verdict)}</b> <span class="muted small">(confidence ${pct(v.confidence)}%)</span></div>
+      ${v.verdict === 'contested' ? `<div class="viol nb" style="margin-bottom:8px">! The reviewing agent did not approve this plan in 3 rounds. The plan broke no policy rule and has no irreversible step, so it is here for you to judge, with the objections below.</div>` : ''}
+      <div>Verdict: <b style="color:${v.verdict==='approve'?'var(--good)':v.verdict==='contested'?'var(--warn)':'var(--bad)'}">${esc(v.verdict)}</b> <span class="muted small">(confidence ${pct(v.confidence)}%)</span></div>
       ${viol.length ? viol.map(x => `<div class="viol ${x.blocking?'':'nb'}">${x.blocking?'✗':'!'} ${esc(x.rule)}: ${esc(x.detail)}</div>`).join('') : '<div class="small" style="color:var(--good)">✓ all policy checks passed</div>'}
       ${(v.issues||[]).map(i => `<div class="small muted">• ${esc(i)}</div>`).join('')}</div>`; }
   if (inc.status === 'awaiting_approval')
     P += `<div class="card" style="border-color:var(--warn)"><h3>Your decision</h3>
       <div class="small muted" style="margin-bottom:8px">Nothing has been executed. Approving runs the plan step by step (against the live broken service when one is attached, a sandbox simulation for your own input), checks each step, and saves the decision to memory. Rejecting saves your note so future proposals learn from it.</div>
+      ${s.first_approval ? `<div class="viol nb" style="margin-bottom:8px">! Approved by <b>${esc(s.first_approval.approver)}</b>. A second, different approver is needed because ${esc(s.first_approval.why)}.</div>` : ''}
+      ${whoFields()}
       <input type="text" id="note" placeholder="Note for the record (optional)" aria-label="Decision note">
       <label class="small muted" style="display:block;margin-top:6px"><input type="checkbox" id="simfail"> Make the last step fail, to see the executor stop and roll back</label>
       <div class="row"><button class="good" id="approve">Approve plan</button><button class="bad" id="reject">Reject</button></div></div>`;
@@ -458,7 +468,7 @@ function renderDetail(inc) {
       ${vp.criteria.map(c => `<div class="small">${vp.status==='passed'?'☑':'☐'} ${esc(c)}</div>`).join('')}
       <pre>${vp.checks.map(c => `$ ${esc(c.command)}    # verifies step ${c.step} (${esc(c.action)})`).join('\n')}</pre>
       ${vp.sandbox ? `<div class="small" style="margin:6px 0">${tgt ? 'Live target says' : 'Sandbox says'}: step checks ${vp.sandbox.checks_passed ? '<b style="color:var(--good)">passed</b>' : '<b style="color:var(--bad)">failed</b>'}${vp.sandbox.symptom ? ` · <b style="color:${vp.sandbox.symptom.cleared ? 'var(--good)' : 'var(--bad)'}">${esc(vp.sandbox.symptom.detail)}</b>` : ' · no known fault to reproduce for this input, so only the step checks ran'}. The decision is still yours.</div>` : ''}
-      ${vp.status === 'pending' ? `<input type="text" id="vnote" placeholder="What did you see? (optional)" aria-label="Verification note">
+      ${vp.status === 'pending' ? `${whoFields()}<input type="text" id="vnote" placeholder="What did you see? (optional)" aria-label="Verification note">
         <div class="row"><button class="good" id="vpass">Checks passed</button><button class="bad" id="vfail">Fix did not hold</button></div>`
         : `<div style="color:${col}"><b>${vp.status === 'passed' ? 'Verified: resolved' : 'Failed: reopened, and memory records that this fix did not hold'}</b>${s.verification_note ? ` · ${esc(s.verification_note)}` : ''}</div>`}</div>`;
   }
@@ -493,7 +503,7 @@ function renderDetail(inc) {
   const body = {diagnosis: D, plan: P, execution: X, trace: T};
   h += tabs.map(([k]) => `<div class="tab ${tab===k?'on':''}" role="tabpanel" data-panel="${k}">${body[k]}</div>`).join('');
 
-  const note = $('note')?.value, vnote = $('vnote')?.value, sf = $('simfail')?.checked;
+  const note = $('note')?.value, vnote = $('vnote')?.value, sf = $('simfail')?.checked; if ($('who')) who();
   const openDetails = new Set([...document.querySelectorAll('#probes details[open] summary')].map(x => x.textContent));
   $('detail').innerHTML = h;
   if ($('note') && note) $('note').value = note;
@@ -547,7 +557,7 @@ async function exportOtel(e) {
 async function verifyFix(passed) {
   const note = $('vnote')?.value || '';
   try {
-    const r = await post(`/api/incidents/${current}/verify`, {passed, note, ...(signed[current] || {})});
+    const r = await post(`/api/incidents/${current}/verify`, {passed, note, approver: who().name, ...(signed[current] || {})}, who().headers);
     signed[current] = {snapshot: r.snapshot, token: r.token};
     live = r.incident; render(live);
   } catch (e) { alert(e.message); }
@@ -559,7 +569,7 @@ async function decide(approve) {
   const simulate_failure = approve && $('simfail')?.checked && n ? n : undefined;
   if ($('approve')) { $('approve').disabled = true; $('reject').disabled = true; $('approve').textContent = approve ? 'Running the plan…' : 'Approve plan'; }
   try {
-    const r = await post(`/api/incidents/${current}/decision`, {approve, note, simulate_failure, ...(signed[current] || {})});
+    const r = await post(`/api/incidents/${current}/decision`, {approve, note, simulate_failure, approver: who().name, ...(signed[current] || {})}, who().headers);
     signed[current] = {snapshot: r.snapshot, token: r.token};
     userTab = false; live = r.incident; render(live);
     if (approve) tourDone(simulate_failure ? 3 : 1);
@@ -593,7 +603,7 @@ async function loadMetrics() {
     ['Plan revisions', k.revise||0], ['Escalated', s.escalated||0],
     ['Avg agent call', `${m.agent_call_latency_ms.avg} ms`], ['Pipeline p50', `${m.pipeline_seconds.p50} s`],
   ].map(([l,v]) => `<div><b>${esc(v)}</b>${esc(l)}</div>`).join('');
-  api('/api/audit/verify').then(a => { $('audit').innerHTML = `<b style="color:${a.ok ? 'var(--good)' : 'var(--bad)'}">${a.ok ? '✓ Audit chain intact' : '✗ Audit chain broken at entry ' + a.broken_at}</b> · ${a.entries} hash-linked entries of human decisions and executed actions · <a href="/api/audit" target="_blank">view</a>`; }).catch(() => {});
+  api('/api/audit/verify').then(a => { $('audit').innerHTML = `<b style="color:${a.ok ? 'var(--good)' : 'var(--bad)'}">${a.ok ? '✓ Audit chain intact' : '✗ Audit chain broken at entry ' + a.broken_at}</b> · ${a.entries} ${a.keyed ? 'keyed, ' : ''}hash-linked entries of human decisions and executed actions · stored in ${a.storage === 'postgres' ? 'Postgres, shared by every instance' : 'this instance'} · <a href="/api/audit" target="_blank">view</a>`; }).catch(() => {});
 }
 renderPipe(null); renderHome(); loadRecent(); loadMetrics();
 // deep link from the MCP tool or the Slack card: /?incident=<id> opens that incident for review

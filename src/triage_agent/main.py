@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from .config import load_dotenv
 from .otel import to_otlp
 from .mcp import MCPServer
+from .kube import KubectlRunner
 from .executor import execute, postmortem, verification_plan
 from .sandbox import Sandbox, known_fault
 from .sandbox import fault_by_id
@@ -26,7 +27,9 @@ from .redact import redact
 from .llm import LLM, providers_from_env
 from .orchestrator import MAX_INPUT_CHARS, Orchestrator, fingerprint
 from .policy import ACTION_CATALOG
-from .store import Store
+from .notify import notify_slack_decision
+from .policy import ACTION_CATALOG as _CATALOG
+from .store import Store, open_store
 
 STATIC = Path(__file__).parent / "static"
 
@@ -67,7 +70,8 @@ def alerts_to_text(alerts: list[dict], common: dict) -> str:
 
 class VerifyIn(BaseModel):
     passed: bool
-    note: str = ""
+    note: str = Field(default="", max_length=1000)
+    approver: str = Field(default="", max_length=80)
     snapshot: str | None = None
     token: str | None = None
 
@@ -75,6 +79,7 @@ class VerifyIn(BaseModel):
 class Decision(BaseModel):
     approve: bool
     note: str = Field(default="", max_length=1000)
+    approver: str = Field(default="", max_length=80)  # who is deciding; replaced by the token's owner when tokens are on
     # Serverless hosts may route the decision to a different instance than the one that ran
     # the incident. The client then sends back the signed snapshot it received.
     snapshot: str | None = Field(default=None, max_length=400_000)
@@ -91,6 +96,48 @@ def _snapshot_key() -> bytes:
     return hashlib.sha256(b"incident-snapshot:" + seed.encode()).digest()
 
 
+def audit_key() -> bytes | None:
+    """Key for the audit chain. Only a secret that survives restarts will do: a per-process random key would
+    make yesterday's entries look tampered with."""
+    seed = (os.environ.get("AUDIT_SECRET") or os.environ.get("SNAPSHOT_SECRET") or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("ANTHROPIC_API_KEY"))
+    return hashlib.sha256(b"audit-chain:" + seed.encode()).digest() if seed else None
+
+
+def approver_tokens() -> dict[str, str]:
+    """APPROVER_TOKENS="asha:long-random-token,ben:another": token -> name. Empty means open approval (demo)."""
+    out = {}
+    for pair in os.environ.get("APPROVER_TOKENS", "").split(","):
+        name, _, token = pair.strip().partition(":")
+        if name and len(token) >= 16:
+            out[token] = name
+    return out
+
+
+def identify(request: Request, declared: str) -> dict[str, str]:
+    """Who is making this decision. With tokens configured the name comes from the token and nothing else."""
+    tokens = approver_tokens()
+    if not tokens:
+        return {"approver": declared.strip()[:80] or "anonymous", "identity": "self-declared"}
+    sent = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    for token, name in tokens.items():
+        if sent and hmac.compare_digest(sent.encode(), token.encode()):
+            return {"approver": name, "identity": "token"}
+    raise HTTPException(401, "approving needs an approver token (Authorization: Bearer ...)")
+
+
+def needs_second_approver(state: dict) -> str:
+    """Two different people must approve a plan with an irreversible step, or one the reviewing agent objected to."""
+    if not approver_tokens() or os.environ.get("TWO_PERSON_RULE", "1") == "0":
+        return ""
+    acts = (state.get("proposal") or {}).get("actions", [])
+    if any(_CATALOG[a["action"]].risk == "high" for a in acts if a.get("action") in _CATALOG):
+        return "the plan has a high-risk, irreversible step"
+    if (state.get("verification") or {}).get("verdict") == "contested":
+        return "the reviewing agent did not approve this plan"
+    return ""
+
+
 def sign(text: str) -> str:
     return hmac.new(_snapshot_key(), text.encode(), hashlib.sha256).hexdigest()
 
@@ -103,7 +150,9 @@ class RateLimiter:
         self.hits: dict[str, deque[float]] = defaultdict(deque)
         self.lock = threading.Lock()
 
-    def allow(self, key: str) -> bool:
+    def allow(self, key: str, store: Store | None = None) -> bool:
+        if store is not None and store.backend == "postgres":  # shared by every instance
+            return store.hit(key, self.limit, self.window)
         now = time.monotonic()
         with self.lock:
             q = self.hits[key]
@@ -137,7 +186,7 @@ def _origin_allowed(origin: str, host: str) -> bool:
 
 def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     load_dotenv()
-    orch = orchestrator or Orchestrator(LLM(providers_from_env()), Store(os.environ.get("DB_PATH") or ("/tmp/triage.db" if os.environ.get("VERCEL") else "triage.db")))
+    orch = orchestrator or Orchestrator(LLM(providers_from_env()), open_store(audit_key()))
     limiter = RateLimiter(int(os.environ.get("RATE_LIMIT_PER_MIN", "6")), 60)
     decisions_lock = threading.Lock()
     app = FastAPI(title="Incident Triage Agents", version="1.0")
@@ -165,12 +214,15 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "provider": orch.llm.name}
+        return {"ok": True, "provider": orch.llm.name, "storage": orch.store.backend,
+                "approval": "token" if approver_tokens() else "open",
+                "two_person_rule": bool(approver_tokens()) and os.environ.get("TWO_PERSON_RULE", "1") != "0",
+                "slack": os.environ.get("SLACK_WEBHOOK_URL", "").startswith("https://hooks.slack.com/")}
 
     @app.post("/api/incidents", status_code=202)
     def create(body: IncidentIn, bg: BackgroundTasks, request: Request):
         client = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0]
-        if not limiter.allow(client):
+        if not limiter.allow(client, orch.store):
             raise HTTPException(429, "rate limit: try again in a minute")
         iid, dup = orch.start(body.input)
         if not dup:
@@ -182,7 +234,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         """Run the pipeline inside this request and stream every trace event as NDJSON.
         Works on serverless hosts, which stop background work once a response is sent."""
         client = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0]
-        if not limiter.allow(client):
+        if not limiter.allow(client, orch.store):
             raise HTTPException(429, "rate limit: try again in a minute")
         iid, dup = orch.start(body.input)
         q: queue.Queue = queue.Queue()
@@ -281,7 +333,8 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             t.close()
 
     @app.post("/api/incidents/{iid}/decision")
-    def decide(iid: str, d: Decision):
+    def decide(iid: str, d: Decision, request: Request):
+        who = identify(request, d.approver)
         with decisions_lock:  # one decision per incident, even under concurrent clicks
             inc = _load(iid, d.snapshot, d.token)
             if inc["status"] != "awaiting_approval":
@@ -289,14 +342,28 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             state = inc["state"]
             state["decision_note"] = d.note
             status = "approved" if d.approve else "rejected"
-            orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note})
+            why_two = needs_second_approver(state) if d.approve else ""
+            first = state.get("first_approval")
+            if why_two and not first:
+                state["first_approval"] = {**who, "note": d.note, "why": why_two}
+                orch.store.add_event(iid, "human", "decision", {"status": "first_approval", "note": d.note, **who,
+                                                                "waiting_for": "a second approver", "why": why_two})
+                orch.store.update_incident(iid, state=state)
+                return {"id": iid, "status": "awaiting_approval", "needs_second_approver": why_two, **_signed(iid)}
+            if why_two and first["approver"] == who["approver"]:
+                raise HTTPException(409, f"a second, different approver is needed: {why_two}")
+            state["approved_by"] = [x for x in [(first or {}).get("approver"), who["approver"]] if x] if d.approve else []
+            state["decided_by"] = who
+            orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note, **who,
+                                                            **({"second_approver_for": first["approver"]} if why_two else {})})
             if d.approve:
                 fault = (fault_by_id(state["target_scenario"]) if state.get("target_scenario")
                          else known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", "")))
                 # A sample incident has a known fault, so it runs against a live target: a real service that is
                 # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
                 target = None
-                if fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0":
+                if (fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0"
+                        and os.environ.get("RUNNER") != "kubectl"):
                     try:
                         target = LiveTarget(fault, d.simulate_failure)
                     except Exception:  # no socket or temp dir on this host: fall back to the sandbox
@@ -314,7 +381,8 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
                         return h
 
                     before = watch("before", 4) if target else None
-                    run = execute(state["proposal"], target or Sandbox(fault, d.simulate_failure))
+                    runner = target or (KubectlRunner() if os.environ.get("RUNNER") == "kubectl" else Sandbox(fault, d.simulate_failure))
+                    run = execute(state["proposal"], runner)
                     live = None
                     if target:  # keep watching after the last step: a fix has to hold, not just pass once
                         after = watch("after", 6)
@@ -342,10 +410,12 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             orch.store.add_event(iid, "memory", "stored",
                                  {"note": f"{status} plan saved; future runs can retrieve it as incident:{iid}"})
             orch.store.update_incident(iid, status=status, state=state)
+        notify_slack_decision(orch.store.get_incident(iid), who["approver"], orch.store.verify_audit())
         return {"id": iid, "status": status, **_signed(iid)}
 
     @app.post("/api/incidents/{iid}/verify")
-    def verify(iid: str, v: VerifyIn):
+    def verify(iid: str, v: VerifyIn, request: Request):
+        who = identify(request, v.approver)
         """A human reports whether the success checks passed. Only then is the incident resolved;
         a failed check reopens it, and memory records that this fix did not hold."""
         with decisions_lock:
@@ -356,9 +426,10 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             status = "resolved" if v.passed else "reopened"
             state.setdefault("verification_plan", {})["status"] = "passed" if v.passed else "failed"
             state["verification_note"] = v.note
-            orch.store.add_event(iid, "human", "verified", {"passed": v.passed, "note": v.note, "status": status})
+            orch.store.add_event(iid, "human", "verified", {"passed": v.passed, "note": v.note, "status": status, **who})
             state["postmortem"] = postmortem(iid, state, state.get("decision_note", ""))
             orch.store.update_incident(iid, status=status, state=state)
+        notify_slack_decision(orch.store.get_incident(iid), who["approver"], orch.store.verify_audit())
         return {"id": iid, "status": status, **_signed(iid)}
 
     @app.get("/api/incidents/{iid}/otel")
@@ -388,7 +459,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         firing = [a for a in payload.get("alerts", []) if a.get("status", payload.get("status")) == "firing"]
         if not firing:
             return {"id": None, "ignored": "no firing alerts"}
-        if not limiter.allow(client):
+        if not limiter.allow(client, orch.store):
             raise HTTPException(429, "rate limit: try again in a minute")
         text = alerts_to_text(firing, payload.get("commonLabels") or {})
         iid, dup = orch.start(text)

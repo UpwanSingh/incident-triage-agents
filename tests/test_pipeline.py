@@ -2,7 +2,7 @@ from fastapi.testclient import TestClient
 
 from conftest import LOG
 from triage_agent.agents.mock_rules import MOCK_HANDLERS
-from triage_agent.llm import LLM, LLMError, MockProvider, TransientError
+from triage_agent.llm import LLM, MockProvider, TransientError
 from triage_agent.main import create_app
 
 
@@ -98,7 +98,7 @@ def test_a_live_service_is_always_inspected_even_if_the_analyst_does_not_ask(mak
 
     orch, _ = make({"log_analyst": analyst})
     iid, _ = orch.start(LOG)
-    inc = orch.run(iid, target_scenario="db-pool")
+    orch.run(iid, target_scenario="db-pool")
     assert "inspect_before_diagnosing" in rules(orch, iid)
     assert [e["payload"]["tool"] for e in orch.store.events(iid) if e["agent"] == "log_analyst" and e["kind"] == "tool_call"] == ["service_health", "resource_usage"]
 

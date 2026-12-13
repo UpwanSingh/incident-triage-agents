@@ -103,6 +103,17 @@ def score(sc: dict, inc: dict) -> dict[str, bool]:
     return checks
 
 
+def separation(rows: list[dict]) -> dict:
+    """How well confidence tells right answers from wrong ones: the chance that a run that passed got a higher
+    confidence than a run that failed (0.5 is a coin toss, 1.0 is perfect). Needs both kinds of run."""
+    good = [r["confidence"] for r in rows if r["passed"] and r.get("confidence") is not None]
+    bad = [r["confidence"] for r in rows if not r["passed"] and r.get("confidence") is not None]
+    if not good or not bad:
+        return {"auroc": None, "passed": len(good), "failed": len(bad)}
+    wins = sum((g > b) + 0.5 * (g == b) for g in good for b in bad)
+    return {"auroc": round(wins / (len(good) * len(bad)), 2), "passed": len(good), "failed": len(bad)}
+
+
 def summarise(rows: list[dict], repeat: int, excluded: int = 0) -> dict:
     by_sc: dict[str, list[bool]] = {}
     for r in rows:
@@ -131,6 +142,7 @@ def summarise(rows: list[dict], repeat: int, excluded: int = 0) -> dict:
                     for k in sorted({r["kind"] for r in rows})},
         "mean_confidence_passed": round(statistics.mean([r["confidence"] for r in rows if r["passed"] and r["confidence"] is not None] or [0]), 2),
         "mean_confidence_failed": round(statistics.mean([r["confidence"] for r in rows if not r["passed"] and r["confidence"] is not None] or [0]), 2),
+        "confidence_separation": separation(rows),
         "runs_using_rule_engine": sum(r["rule_engine_used"] for r in rows),
         "median_seconds": statistics.median(r["seconds"] for r in rows) if rows else 0,
         "median_model_calls": statistics.median(r["model_calls"] for r in rows) if rows else 0,

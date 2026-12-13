@@ -1,0 +1,36 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"  # weekly, so a newly published vulnerability in a dependency fails the build
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --all-extras
+      - name: Lint (real bugs, and any use of exec, eval or a shell)
+        run: uvx ruff check src scripts tests demo api
+      - name: Dependency audit (known vulnerabilities in what the app installs)
+        run: uvx pip-audit -r requirements.txt
+      - name: Offline test suite (mock provider, no keys needed; store tests run on SQLite and on Postgres)
+        run: uv run pytest -q
+      - name: Offline eval smoke run (keyword mock baseline)
+        run: LLM_PROVIDERS=mock uv run python scripts/run_eval.py --out /tmp/mock_eval.json

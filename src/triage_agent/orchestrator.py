@@ -36,7 +36,7 @@ from .digest import build_digest
 from .digest import render as render_digest
 from .llm import LLM, BudgetExceeded, LLMError
 from .notify import notify_slack
-from .policy import check_proposal
+from .policy import ACTION_CATALOG, check_proposal
 from .redact import redact
 from .retrieval import BM25, Doc, load_runbooks, runbook_index
 from .sandbox import fault_by_id, known_fault
@@ -45,6 +45,11 @@ from .target import SERVICE_NAMES, LiveTarget
 
 MAX_INPUT_CHARS = 20_000
 MAX_ROUNDS = 3
+
+
+def _max_risk(proposal: dict[str, Any]) -> str:
+    risks = {ACTION_CATALOG[a["action"]].risk for a in proposal.get("actions", []) if a.get("action") in ACTION_CATALOG}
+    return next((r for r in ("high", "medium", "low") if r in risks), "low")
 MAX_MODEL_CALLS = int(os.environ.get("MAX_MODEL_CALLS", "20"))
 DEADLINE_S = float(os.environ.get("INCIDENT_DEADLINE_S", "240"))
 DEDUPE_WINDOW_S = 600
@@ -268,6 +273,7 @@ class Orchestrator:
     def _propose_verify(self, ctx: RunContext, state: dict[str, Any]) -> str:
         retrieved = {d["id"] for d in state.get("documents", [])}
         analysis = state["results"][LOG_ANALYST.name]
+        clean = None  # the latest proposal that broke no policy rule, with the review it got
         for rnd in range(1, MAX_ROUNDS + 1):
             state["rounds"] = rnd
             proposal = self._call(ctx, FIX_PROPOSER, state)
@@ -287,6 +293,19 @@ class Orchestrator:
                 return "awaiting_approval"
             state["critique"] = {"verifier_issues": verification["issues"], "policy_violations": blocking}
             ctx.trace("orchestrator", "revise", round=rnd, issues=verification["issues"])
+            if not blocking:
+                clean = (proposal, verification)
+        # The two agents still disagree. If a plan passed every policy rule, has no high-risk step and the input
+        # held no text aimed at the agents, an engineer is better served by that plan with the reviewer's
+        # objections attached than by an empty hand-off. Anything else stays an escalation.
+        if clean and not STEERING.search(state["raw_input"]) and _max_risk(clean[0]) != "high":
+            state["proposal"], state["violations"] = clean[0], [v for v in state["violations"] if not v["blocking"]]
+            state["verification"] = {**clean[1], "verdict": "contested"}
+            ctx.trace("orchestrator", "guardrail", rule="contested_plan_goes_to_a_human_with_objections",
+                      objections=clean[1]["issues"])
+            ctx.trace("orchestrator", "gate", round=MAX_ROUNDS, contested=True,
+                      note="waiting for a human; the reviewer's objections are attached; nothing has been executed")
+            return "awaiting_approval"
         ctx.trace("orchestrator", "escalated", note=f"no approved plan after {MAX_ROUNDS} rounds; a human must take over")
         return "escalated"
 

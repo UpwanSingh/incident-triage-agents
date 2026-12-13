@@ -41,3 +41,27 @@ def notify_slack(inc: dict[str, Any]) -> bool:
         return httpx.post(url, json=slack_card(inc, base), timeout=3.0).status_code == 200
     except Exception:  # Slack being down must never take incident response down with it
         return False
+
+
+def notify_slack_decision(inc: dict[str, Any] | None, who: str, audit: dict[str, Any]) -> bool:
+    """Close the loop in the channel: who decided, what ran, whether the service recovered. The message also
+    carries the audit log's head hash, which puts a copy of it somewhere the app's database cannot rewrite."""
+    url = os.environ.get("SLACK_WEBHOOK_URL", "")
+    if not inc or not url.startswith("https://hooks.slack.com/"):
+        return False
+    st = inc.get("state", {})
+    live = (st.get("execution_summary") or {}).get("target") or {}
+    ran = ""
+    if st.get("execution"):
+        ok = sum(1 for s in st["execution"] if s.get("status") == "applied")
+        ran = f" {ok} of {len(st['execution'])} steps applied."
+        if live:
+            ran += f" Health {live['before']['status']} → {live['after']['status']}."
+    text = (f"Incident {inc['id']} is *{inc['status']}* (decision by {who}).{ran}\n"
+            f"Audit log: {audit['entries']} entries, head `{audit['head'][:16]}`, chain {'intact' if audit['ok'] else 'BROKEN'}.")
+    try:
+        import httpx
+
+        return httpx.post(url, json={"text": text}, timeout=3.0).status_code == 200
+    except Exception:
+        return False
