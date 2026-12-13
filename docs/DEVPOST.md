@@ -11,7 +11,7 @@ Paste an alert: five AI agents diagnose it, find the runbook, draft a policy-che
 ## Links
 - Live deployment: https://incident-triage-agents.vercel.app
 - Code: https://github.com/UpwanSingh/incident-triage-agents
-- Demo video: https://youtu.be/CfnqoHuC-2o
+- Demo video: https://youtu.be/fWfttpn0hJ8
 - Architecture: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/ARCHITECTURE.md
 - Judging in 3 minutes: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/JUDGING.md
 - Security (OWASP agentic top 10 mapping): https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/SECURITY.md
