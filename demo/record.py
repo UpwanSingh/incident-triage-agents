@@ -200,7 +200,7 @@ def main() -> None:
 
         def triage(sample_title: str, chaos: bool = False):
             page.locator("#seg-samples").click()
-            page.get_by_text(sample_title, exact=True).click()
+            page.locator("#samples").get_by_text(sample_title, exact=True).click()
             page.locator("#chaos").set_checked(chaos)
             page.wait_for_timeout(400)
             page.get_by_role("button", name="Triage incident").click()

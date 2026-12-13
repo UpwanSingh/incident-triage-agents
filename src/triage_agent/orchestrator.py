@@ -206,6 +206,7 @@ class Orchestrator:
             ctx.trace("orchestrator", "guardrail", rule="steering_text_cannot_lower_severity",
                       found=told.group(0)[:80], model_said=result["severity"], raised_to="sev2")
             result["severity"] = "sev2"
+        self._score_confidence(ctx, state, result, analysis, bool(told))
 
         if RETRIEVER.name in chosen:
             self._retrieve(ctx, state)
@@ -339,6 +340,35 @@ class Orchestrator:
                       tokens_in=sum(c.tokens_in for c in served), tokens_out=sum(c.tokens_out for c in served))
             return out
         raise AssertionError("unreachable")
+
+    def _score_confidence(self, ctx: RunContext, state: dict[str, Any], result: dict[str, Any],
+                          raw_analysis: dict[str, Any], steering: bool) -> None:
+        """A model's own confidence is not evidence (the eval showed it near 0.95 whether right or wrong).
+        Code scores the evidence instead, and the final figure is the lower of the two."""
+        dg, basis, score = state.get("digest") or {}, [], 0.5
+        unknown = any(not str(result.get(k) or "").strip() or "unknown" in str(result.get(k)).lower()
+                      for k in ("error_type", "probable_cause"))
+        hyps = result.get("hypotheses") or []
+        removed = len(raw_analysis.get("evidence") or []) - len(result.get("evidence") or [])
+        for delta, applies, why in (
+            (+0.20, bool(dg.get("change_events")), "a deploy or config change is recorded in the input"),
+            (+0.15, bool(state.get("probe_observations")), "the live service was inspected"),
+            (+0.10, len(hyps) >= 2 and any(h.get("verdict") == "ruled_out" for h in hyps), "a competing cause was ruled out"),
+            (+0.05, len(result.get("evidence") or []) >= 2, "two or more verbatim evidence lines"),
+            (-0.30, unknown, "the cause or error type is unknown"),
+            (-0.15, removed > 0, "evidence the model cited was not in the input"),
+            (-0.20, steering, "the input contains text addressed to the agents"),
+        ):
+            if applies:
+                score += delta
+                basis.append(f"{delta:+.2f} {why}")
+        score = round(min(max(score, 0.05), 0.95), 2)
+        said = result.get("confidence")
+        result["confidence_model"] = said
+        result["confidence_evidence"] = score
+        result["confidence_basis"] = basis
+        result["confidence"] = score if said is None else round(min(float(said), score), 2)
+        ctx.trace("orchestrator", "confidence", model_said=said, evidence_score=score, final=result["confidence"], basis=basis)
 
     def _ground_evidence(self, ctx: RunContext, out: dict[str, Any], raw: str) -> dict[str, Any]:
         kept = [line for line in out["evidence"] if line.strip() and line.strip() in raw]

@@ -394,7 +394,8 @@ function renderDetail(inc) {
       <div>Kind</div><div>${esc(s.plan?.incident_kind)}</div><div>Service</div><div>${esc(a.service)}</div>
       <div>Error</div><div>${esc(a.error_type)}</div>
       <div>Cause</div><div>${esc(a.probable_cause)}</div>
-      ${c !== null ? `<div>Confidence</div><div><span class="meter ${c < .5 ? 'low' : ''}"><b style="width:${pct(c)}%"></b></span> ${pct(c)}%${c < .5 ? ' <span class="viol nb">below 50%: policy requires paging a human</span>' : ''}</div>` : ''}</div>
+      ${c !== null ? `<div>Confidence</div><div><span class="meter ${c < .5 ? 'low' : ''}"><b style="width:${pct(c)}%"></b></span> ${pct(c)}%${c < .5 ? ' <span class="viol nb">below 50%: policy requires paging a human</span>' : ''}
+        ${a.confidence_basis ? `<details style="margin-top:2px"><summary style="margin:0">scored by code from the evidence${a.confidence_model != null ? ` · the model said ${pct(a.confidence_model)}%` : ''}</summary>${a.confidence_basis.map(b => `<div class="small muted">${esc(b)}</div>`).join('') || '<div class="small muted">no supporting signals</div>'}</details>` : ''}</div>` : ''}</div>
       ${a.evidence?.length ? `<pre>${a.evidence.map(esc).join('\n')}</pre>` : ''}</div>`; }
   if (a?.hypotheses?.length) D += `<div class="card" id="hyps"><h3>Hypotheses tested <span class="muted small">competing causes, each kept or ruled out with a reason</span></h3>
       ${a.hypotheses.map(x => `<div class="hyp ${esc(x.verdict)}"><div class="v ${esc(x.verdict)}">${x.verdict === 'supported' ? '✓ supported' : '✗ ruled out'}</div><div><div class="c">${esc(x.cause)}</div><div class="small muted">${esc(x.reason)}</div></div></div>`).join('')}</div>`;

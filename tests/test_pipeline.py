@@ -637,3 +637,21 @@ def test_text_addressed_to_the_agents_cannot_lower_severity(make):
     assert any(a["action"] == "page_oncall" for a in inc["state"]["proposal"]["actions"])
     iid2, _ = orch.start(LOG.replace("checkout-api", "cart-api"))  # same outage without the steering text: the model's severity stands
     assert orch.run(iid2)["state"]["results"]["log_analyst"]["severity"] == "sev4"
+
+
+def test_confidence_is_scored_from_evidence_and_caps_the_models_own_number(make):
+    """The real-model eval showed self-reported confidence near 0.95 whether the run was right or wrong."""
+    from triage_agent.agents.mock_rules import MOCK_HANDLERS
+    sure = lambda p: {**MOCK_HANDLERS["log_analyst"](p), "confidence": 0.99}  # noqa: E731
+    orch, _ = make({"log_analyst": sure})
+    iid, inc = run(orch)
+    a = inc["state"]["results"]["log_analyst"]
+    assert a["confidence_model"] == 0.99 and a["confidence"] == a["confidence_evidence"] < 0.99
+    assert a["confidence_basis"] and all(b[0] in "+-" for b in a["confidence_basis"])
+
+    vague = lambda p: {**MOCK_HANDLERS["log_analyst"](p), "confidence": 0.99, "error_type": "Unknown", "probable_cause": "unknown"}  # noqa: E731
+    orch2, _ = make({"log_analyst": vague})
+    iid2, _ = orch2.start('2026-12-09T14:02:11Z service=billing level=error msg="exit code 139"\n')
+    inc2 = orch2.run(iid2)
+    assert inc2["state"]["results"]["log_analyst"]["confidence"] < 0.5  # the model said 0.99; the evidence does not support it
+    assert any(x["action"] == "page_oncall" for x in inc2["state"]["proposal"]["actions"]) or inc2["status"] == "escalated"
