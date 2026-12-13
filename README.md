@@ -212,6 +212,9 @@ may land on a different instance, the final incident state is returned with an H
 request sends it back; a tampered snapshot is rejected (`test_stream_endpoint_and_cross_instance_decision`).
 `render.yaml` and the `Dockerfile` run the same app as a long-lived container.
 
+The live demo has `DATABASE_URL` (a free Neon Postgres) and `SLACK_WEBHOOK_URL` set, so `/api/health` reports
+`"storage": "postgres", "slack": true`. Approver tokens are left off there so judges can click Approve.
+
 Settings that turn the demo into a deployment:
 
 | Setting | What it does |
