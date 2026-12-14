@@ -334,7 +334,7 @@ function renderPipe(inc) {
 }
 
 const STATUS_TEXT = {
-  running: 'Agents working…', awaiting_approval: 'Waiting for your approval', approved: 'Executed: confirm the fix worked', resolved: 'Resolved: fix verified by a human', reopened: 'Reopened: the fix failed or did not hold',
+  running: 'Agents working…', executing: 'Running the approved plan…', awaiting_approval: 'Waiting for your approval', approved: 'Executed: confirm the fix worked', resolved: 'Resolved: fix verified by a human', reopened: 'Reopened: the fix failed or did not hold',
   rejected: 'Rejected by human', escalated: 'Escalated: agents could not produce a safe plan', failed: 'Failed', closed: 'Closed: no action needed'
 };
 const pct = x => Math.round((x || 0) * 100);

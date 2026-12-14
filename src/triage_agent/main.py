@@ -215,6 +215,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
     @app.get("/api/health")
     def health():
         return {"ok": True, "provider": orch.llm.name, "storage": orch.store.backend,
+                "storage_ok": orch.store.ping(), **({"storage_degraded": orch.store.degraded} if orch.store.degraded else {}),
                 "approval": "token" if approver_tokens() else "open",
                 "two_person_rule": bool(approver_tokens()) and os.environ.get("TWO_PERSON_RULE", "1") != "0",
                 "slack": os.environ.get("SLACK_WEBHOOK_URL", "").startswith("https://hooks.slack.com/")}
@@ -342,74 +343,82 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             state = inc["state"]
             state["decision_note"] = d.note
             status = "approved" if d.approve else "rejected"
-            why_two = needs_second_approver(state) if d.approve else ""
-            first = state.get("first_approval")
-            if why_two and not first:
-                state["first_approval"] = {**who, "note": d.note, "why": why_two}
-                orch.store.add_event(iid, "human", "decision", {"status": "first_approval", "note": d.note, **who,
-                                                                "waiting_for": "a second approver", "why": why_two})
-                orch.store.update_incident(iid, state=state)
-                return {"id": iid, "status": "awaiting_approval", "needs_second_approver": why_two, **_signed(iid)}
-            if why_two and first["approver"] == who["approver"]:
-                raise HTTPException(409, f"a second, different approver is needed: {why_two}")
-            state["approved_by"] = [x for x in [(first or {}).get("approver"), who["approver"]] if x] if d.approve else []
-            state["decided_by"] = who
-            orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note, **who,
-                                                            **({"second_approver_for": first["approver"]} if why_two else {})})
-            if d.approve:
-                fault = (fault_by_id(state["target_scenario"]) if state.get("target_scenario")
-                         else known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", "")))
-                # A sample incident has a known fault, so it runs against a live target: a real service that is
-                # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
-                target = None
-                if (fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0"
-                        and os.environ.get("RUNNER") != "kubectl"):
+            # The database, not this process, decides who gets to act: with several instances a double click
+            # or two approvers at once must not run the plan twice.
+            if not orch.store.claim(iid, "awaiting_approval", "executing"):
+                raise HTTPException(409, "someone else is deciding this incident right now")
+            try:
+                why_two = needs_second_approver(state) if d.approve else ""
+                first = state.get("first_approval")
+                if why_two and not first:
+                    state["first_approval"] = {**who, "note": d.note, "why": why_two}
+                    orch.store.add_event(iid, "human", "decision", {"status": "first_approval", "note": d.note, **who,
+                                                                    "waiting_for": "a second approver", "why": why_two})
+                    orch.store.update_incident(iid, status="awaiting_approval", state=state)
+                    return {"id": iid, "status": "awaiting_approval", "needs_second_approver": why_two, **_signed(iid)}
+                if why_two and first["approver"] == who["approver"]:
+                    raise HTTPException(409, f"a second, different approver is needed: {why_two}")
+                state["approved_by"] = [x for x in [(first or {}).get("approver"), who["approver"]] if x] if d.approve else []
+                state["decided_by"] = who
+                orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note, **who,
+                                                                **({"second_approver_for": first["approver"]} if why_two else {})})
+                if d.approve:
+                    fault = (fault_by_id(state["target_scenario"]) if state.get("target_scenario")
+                             else known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", "")))
+                    # A sample incident has a known fault, so it runs against a live target: a real service that is
+                    # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
+                    target = None
+                    if (fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0"
+                            and os.environ.get("RUNNER") != "kubectl"):
+                        try:
+                            target = LiveTarget(fault, d.simulate_failure)
+                        except Exception:  # no socket or temp dir on this host: fall back to the sandbox
+                            target = None
                     try:
-                        target = LiveTarget(fault, d.simulate_failure)
-                    except Exception:  # no socket or temp dir on this host: fall back to the sandbox
-                        target = None
-                try:
-                    series = []
+                        series = []
 
-                    def watch(phase: str, n: int) -> dict:
-                        """Probe the service's health n times; the page draws these as the health chart."""
-                        h = {}
-                        for _ in range(n):
-                            h = target.probe()
-                            series.append({"phase": phase, "status": h["status"], "failed": int(h["failed_requests"].split("/")[0])})
-                            time.sleep(0.05)
-                        return h
+                        def watch(phase: str, n: int) -> dict:
+                            """Probe the service's health n times; the page draws these as the health chart."""
+                            h = {}
+                            for _ in range(n):
+                                h = target.probe()
+                                series.append({"phase": phase, "status": h["status"], "failed": int(h["failed_requests"].split("/")[0])})
+                                time.sleep(0.05)
+                            return h
 
-                    before = watch("before", 4) if target else None
-                    runner = target or (KubectlRunner() if os.environ.get("RUNNER") == "kubectl" else Sandbox(fault, d.simulate_failure))
-                    run = execute(state["proposal"], runner)
-                    live = None
-                    if target:  # keep watching after the last step: a fix has to hold, not just pass once
-                        after = watch("after", 6)
-                        held = all(p["status"] == 200 for p in series if p["phase"] == "after")
-                        live = {"before": before, "after": after, "series": series, "held": held,
-                                "service": target.service.name, "requests": target.requests[-40:]}
-                finally:
-                    if target:
-                        target.close()
-                state["execution"] = run["steps"]
-                state["execution_summary"] = {**{k: run[k] for k in ("mode", "ok", "failed_step", "symptom")}, "target": live}
-                orch.store.add_event(iid, "executor", "dry_run", {"mode": run["mode"], "ok": run["ok"], "steps": run["steps"]})
-                state["verification_plan"] = verification_plan(state["proposal"], state["execution"])
-                if run["ok"]:
-                    state["verification_plan"]["sandbox"] = {
-                        "checks_passed": all(s_["check"]["passed"] for s_ in run["steps"]), "symptom": run["symptom"]}
-                    orch.store.add_event(iid, "executor", "verification_pending", state["verification_plan"])
-                else:  # a step failed: earlier steps were rolled back, the incident is open again
-                    status = "reopened"
-                    state["verification_plan"]["status"] = "failed"
-                    state["verification_note"] = f"execution failed at step {run['failed_step']}; earlier steps were rolled back"
-                    orch.store.add_event(iid, "executor", "rolled_back",
-                                         {"failed_step": run["failed_step"], "note": state["verification_note"]})
-                state["postmortem"] = postmortem(iid, state, d.note)
-            orch.store.add_event(iid, "memory", "stored",
-                                 {"note": f"{status} plan saved; future runs can retrieve it as incident:{iid}"})
-            orch.store.update_incident(iid, status=status, state=state)
+                        before = watch("before", 4) if target else None
+                        runner = target or (KubectlRunner() if os.environ.get("RUNNER") == "kubectl" else Sandbox(fault, d.simulate_failure))
+                        run = execute(state["proposal"], runner)
+                        live = None
+                        if target:  # keep watching after the last step: a fix has to hold, not just pass once
+                            after = watch("after", 6)
+                            held = all(p["status"] == 200 for p in series if p["phase"] == "after")
+                            live = {"before": before, "after": after, "series": series, "held": held,
+                                    "service": target.service.name, "requests": target.requests[-40:]}
+                    finally:
+                        if target:
+                            target.close()
+                    state["execution"] = run["steps"]
+                    state["execution_summary"] = {**{k: run[k] for k in ("mode", "ok", "failed_step", "symptom")}, "target": live}
+                    orch.store.add_event(iid, "executor", "dry_run", {"mode": run["mode"], "ok": run["ok"], "steps": run["steps"]})
+                    state["verification_plan"] = verification_plan(state["proposal"], state["execution"])
+                    if run["ok"]:
+                        state["verification_plan"]["sandbox"] = {
+                            "checks_passed": all(s_["check"]["passed"] for s_ in run["steps"]), "symptom": run["symptom"]}
+                        orch.store.add_event(iid, "executor", "verification_pending", state["verification_plan"])
+                    else:  # a step failed: earlier steps were rolled back, the incident is open again
+                        status = "reopened"
+                        state["verification_plan"]["status"] = "failed"
+                        state["verification_note"] = f"execution failed at step {run['failed_step']}; earlier steps were rolled back"
+                        orch.store.add_event(iid, "executor", "rolled_back",
+                                             {"failed_step": run["failed_step"], "note": state["verification_note"]})
+                    state["postmortem"] = postmortem(iid, state, d.note)
+                orch.store.add_event(iid, "memory", "stored",
+                                     {"note": f"{status} plan saved; future runs can retrieve it as incident:{iid}"})
+                orch.store.update_incident(iid, status=status, state=state)
+            except BaseException:
+                orch.store.claim(iid, "executing", "awaiting_approval")  # nothing was decided: give the incident back
+                raise
         notify_slack_decision(orch.store.get_incident(iid), who["approver"], orch.store.verify_audit())
         return {"id": iid, "status": status, **_signed(iid)}
 
@@ -424,6 +433,8 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
                 raise HTTPException(409, f"incident is {inc['status']}, not waiting for verification")
             state = inc["state"]
             status = "resolved" if v.passed else "reopened"
+            if not orch.store.claim(iid, "approved", status):
+                raise HTTPException(409, "someone else just recorded the verification")
             state.setdefault("verification_plan", {})["status"] = "passed" if v.passed else "failed"
             state["verification_note"] = v.note
             orch.store.add_event(iid, "human", "verified", {"passed": v.passed, "note": v.note, "status": status, **who})

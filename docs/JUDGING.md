@@ -45,4 +45,4 @@ maps to one line of the rubric.
 | Architecture (35%) | [ARCHITECTURE.md](ARCHITECTURE.md): hand-written orchestrator, typed state, policy engine that overrides the model, runner interface, failure table |
 | Innovation (25%) | Agents investigate a live service and must rule out competing causes; the fix is proven by a health check, not by the model saying so; confidence below 50% forces a human page |
 | Utility and scalability (25%) | Alertmanager webhook, MCP server, Slack card, own runbooks, Postgres storage shared across instances, kubectl runner, load test in the README, [ROADMAP.md](ROADMAP.md) |
-| Execution and demo (15%) | The live site, the video, 81 offline tests and the eval gate in CI |
+| Execution and demo (15%) | The live site, the video, 89 offline tests and the eval gate in CI |

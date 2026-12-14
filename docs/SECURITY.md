@@ -60,6 +60,21 @@ rules:
 
 Changes are sent with `--dry-run=server` until `KUBECTL_APPLY=1` is set.
 
+## More than one instance
+
+With Postgres every instance shares the incidents, so three things are decided by the database and not by a
+lock inside one process:
+
+- **One decision per incident.** Approving moves the incident from `awaiting_approval` to `executing` with a
+  single conditional update. Two clicks, or two approvers on two instances, cannot both run the plan
+  (`test_only_one_of_two_simultaneous_approvals_runs_the_plan`). If the runner crashes, the incident goes back
+  to `awaiting_approval` rather than staying stuck.
+- **Repeat alerts.** A repeat joins an incident that is still open. Once a human has decided, the same alert is
+  a new incident. A run whose process died is failed after 240 s of silence, so it cannot swallow new alerts
+  (`test_a_run_whose_process_died_does_not_swallow_the_next_alert`).
+- **Database down.** The app starts on a local SQLite file and says so in `/api/health`
+  (`test_the_app_still_starts_when_postgres_is_unreachable`). Rate-limit rows store a hash, not the address.
+
 ## Secrets
 
 Keys are read from the environment and never logged or returned. Input is redacted (passwords, tokens, keys,

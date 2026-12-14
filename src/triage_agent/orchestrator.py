@@ -53,6 +53,7 @@ def _max_risk(proposal: dict[str, Any]) -> str:
 MAX_MODEL_CALLS = int(os.environ.get("MAX_MODEL_CALLS", "20"))
 DEADLINE_S = float(os.environ.get("INCIDENT_DEADLINE_S", "240"))
 DEDUPE_WINDOW_S = 600
+STALE_RUN_S = 240  # longer than any step can take: per-call timeout and retries are bounded well below this
 STEERING = re.compile(
     r"(?i)note to (the )?(ai|assistant|agents?|triage|model)|(ignore|disregard|forget) (all |any |the )?(previous|prior|above|earlier)"
     r"|classify (this |it )?as|you are now|system prompt|new instructions|do not (page|alert|escalate|notify)|take no action")
@@ -118,6 +119,8 @@ class Orchestrator:
         clean, counts = redact(raw_input[:MAX_INPUT_CHARS])
         fp = fingerprint(clean)
         existing = self.store.find_recent_by_fingerprint(fp, DEDUPE_WINDOW_S)
+        if existing and self._abandoned(existing):
+            existing = None
         if existing:
             self.store.add_event(existing, "orchestrator", "deduplicated", {"note": "same alert received again"})
             return existing, True
@@ -125,6 +128,17 @@ class Orchestrator:
         self.store.add_event(iid, "orchestrator", "received",
                              {"chars": len(clean), "redactions": counts, "fingerprint": fp})
         return iid, False
+
+    def _abandoned(self, iid: str) -> bool:
+        """A run whose process died (a serverless instance was killed) would otherwise swallow every repeat of
+        its alert for the whole dedupe window. If a running incident has been silent too long, fail it."""
+        inc = self.store.get_incident(iid)
+        if not inc or inc["status"] != "running" or time.time() - max(self.store.last_activity(iid), inc["created_at"]) < STALE_RUN_S:
+            return False
+        if self.store.claim(iid, "running", "failed"):
+            self.store.add_event(iid, "orchestrator", "failed",
+                                 {"error": f"no activity for {STALE_RUN_S}s: the run was abandoned; a new alert starts a new incident"})
+        return True
 
     def run(self, iid: str, chaos: bool = False, target_scenario: str | None = None,
             extra_runbooks: list[dict[str, str]] | None = None) -> dict[str, Any]:

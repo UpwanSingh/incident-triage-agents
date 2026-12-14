@@ -282,3 +282,66 @@ def test_of_the_contested_plans_the_one_that_acts_on_the_outage_is_kept(make):
     _, inc = run(orch)
     assert inc["status"] == "awaiting_approval"
     assert [a["action"] for a in inc["state"]["proposal"]["actions"]] == ["rollback_deploy", "page_oncall"]
+
+
+# ---------- second gap hunt (14 Dec) ----------
+
+def test_a_repeat_alert_joins_an_open_incident_but_not_one_that_is_already_decided(make):
+    orch, _ = make()
+    c = TestClient(create_app(orch))
+    iid = c.post("/api/incidents", json={"input": LOG}).json()["id"]
+    assert c.post("/api/incidents", json={"input": LOG}).json() == {"id": iid, "deduplicated": True}
+    c.post(f"/api/incidents/{iid}/decision", json={"approve": True})
+    again = c.post("/api/incidents", json={"input": LOG}).json()
+    assert again["id"] != iid and again["deduplicated"] is False  # it came back after the fix: that is a new incident
+
+
+def test_a_run_whose_process_died_does_not_swallow_the_next_alert(make, monkeypatch):
+    import triage_agent.orchestrator as o
+    orch, _ = make()
+    dead, _ = orch.start(LOG)  # started, then the instance was killed: it stays "running" for ever
+    assert orch.start(LOG) == (dead, True)  # still fresh: a repeat joins it
+    monkeypatch.setattr(o, "STALE_RUN_S", 0)
+    fresh, dup = orch.start(LOG)
+    assert fresh != dead and dup is False
+    assert orch.store.get_incident(dead)["status"] == "failed"
+    assert "abandoned" in orch.store.events(dead)[-1]["payload"]["error"]
+
+
+def test_only_one_of_two_simultaneous_approvals_runs_the_plan(store):
+    orch = Orchestrator(LLM([MockProvider(MOCK_HANDLERS)], sleep=lambda s: None), store)
+    c = TestClient(create_app(orch))
+    iid = c.post("/api/incidents", json={"input": LOG}).json()["id"]
+    assert store.claim(iid, "awaiting_approval", "executing")  # another instance got there first
+    r = c.post(f"/api/incidents/{iid}/decision", json={"approve": True})
+    assert r.status_code == 409 and "execution" not in store.get_incident(iid)["state"]
+    assert store.claim(iid, "executing", "awaiting_approval") and not store.claim(iid, "executing", "awaiting_approval")
+    assert c.post(f"/api/incidents/{iid}/decision", json={"approve": True}).json()["status"] == "approved"
+    assert c.post(f"/api/incidents/{iid}/decision", json={"approve": True}).status_code == 409
+    assert len([e for e in store.events(iid) if e["kind"] == "dry_run"]) == 1
+
+
+def test_a_failed_execution_hands_the_incident_back_instead_of_leaving_it_stuck(make, monkeypatch):
+    import triage_agent.main as m
+    orch, _ = make()
+    c = TestClient(create_app(orch), raise_server_exceptions=False)
+    iid = c.post("/api/incidents", json={"input": LOG}).json()["id"]
+    monkeypatch.setattr(m, "execute", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("runner crashed")))
+    assert c.post(f"/api/incidents/{iid}/decision", json={"approve": True}).status_code == 500
+    assert orch.store.get_incident(iid)["status"] == "awaiting_approval"
+
+
+def test_the_app_still_starts_when_postgres_is_unreachable(monkeypatch, tmp_path):
+    from triage_agent.store import open_store
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none?connect_timeout=1")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "fallback.db"))
+    s = open_store()
+    assert s.backend == "sqlite" and "Postgres unreachable" in s.degraded and s.ping()
+    orch = Orchestrator(LLM([MockProvider(MOCK_HANDLERS)], sleep=lambda s: None), s)
+    h = TestClient(create_app(orch)).get("/api/health").json()
+    assert h["storage_ok"] and "Postgres unreachable" in h["storage_degraded"]
+
+
+def test_rate_limit_rows_do_not_store_the_callers_address(store):
+    store.hit("203.0.113.9", 5, 60)
+    assert "203.0.113.9" not in [r[0] for r in store._db.execute("SELECT key FROM hits").fetchall()]

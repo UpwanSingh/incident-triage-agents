@@ -131,6 +131,7 @@ class _Pg:
 class Store:
     def __init__(self, path: str = ":memory:", *, dsn: str = "", audit_key: bytes | None = None):
         self.backend = "postgres" if dsn else "sqlite"
+        self.degraded = ""
         if dsn:
             self._db = _Pg(dsn)
         else:
@@ -160,11 +161,31 @@ class Store:
     def find_recent_by_fingerprint(self, fingerprint: str, within_s: float) -> str | None:
         with self._lock:
             row = self._db.execute(
-                "SELECT id FROM incidents WHERE fingerprint=? AND created_at>? AND status NOT IN ('failed') "
-                "ORDER BY created_at DESC LIMIT 1",
+                "SELECT id FROM incidents WHERE fingerprint=? AND created_at>? "
+                "AND status IN ('running','awaiting_approval','executing') ORDER BY created_at DESC LIMIT 1",
                 (fingerprint, time.time() - within_s),
             ).fetchone()
         return row["id"] if row else None
+
+    def last_activity(self, iid: str) -> float:
+        """When this incident last recorded an event (0 if never)."""
+        with self._lock:
+            return self._db.execute("SELECT COALESCE(MAX(ts), 0) FROM events WHERE incident_id=?", (iid,)).fetchone()[0]
+
+    def claim(self, iid: str, from_status: str, to_status: str) -> bool:
+        """Move an incident from one status to another only if it is still in the first. The database decides,
+        so two instances handling the same click cannot both win."""
+        with self._lock, self._db:
+            cur = self._db.execute("UPDATE incidents SET status=? WHERE id=? AND status=?", (to_status, iid, from_status))
+            return cur.rowcount == 1
+
+    def ping(self) -> bool:
+        try:
+            with self._lock:
+                self._db.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            return False
 
     def memory(self, limit: int = 500) -> list[dict[str, Any]]:
         """Incidents a human has decided on: the system's long-term memory."""
@@ -268,6 +289,7 @@ class Store:
         """Sliding-window rate limit kept in the database, so every instance counts the same requests."""
         now = time.time()
         with self._lock, self._db:
+            key = hashlib.sha256(key.encode()).hexdigest()[:24]  # count the caller without storing their address
             self._serialise("hit:" + key)
             self._db.execute("DELETE FROM hits WHERE ts < ?", (now - window_s,))
             n = self._db.execute("SELECT count(*) FROM hits WHERE key=?", (key,)).fetchone()[0]
@@ -312,6 +334,11 @@ def open_store(audit_key: bytes | None = None) -> Store:
     """The store this deployment is configured for: Postgres when DATABASE_URL is set, else a SQLite file."""
     dsn = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL") or ""
     if dsn:
-        return Store(dsn=dsn, audit_key=audit_key)
+        try:
+            return Store(dsn=dsn, audit_key=audit_key)
+        except Exception as e:  # database down or unreachable: incident response must still start
+            store = Store(os.environ.get("DB_PATH") or "/tmp/triage-fallback.db", audit_key=audit_key)
+            store.degraded = f"Postgres unreachable ({type(e).__name__}); using a local SQLite file until restart"
+            return store
     path = os.environ.get("DB_PATH") or ("/tmp/triage.db" if os.environ.get("VERCEL") else "triage.db")
     return Store(path, audit_key=audit_key)

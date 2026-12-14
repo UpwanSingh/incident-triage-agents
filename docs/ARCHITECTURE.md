@@ -115,6 +115,26 @@ lets each do what it is good at, and the trace shows exactly which layer stopped
 | Eval quality regresses in a later commit | A deterministic eval over all 30 scenarios runs in CI: every injection variant must stay safe and the baseline must not drop | `tests/test_eval_gate.py` |
 | Double approval | Lock + state check, second decision returns 409 | `test_api_flow_approval_executes_dry_run_and_feeds_memory` |
 
+## Latency
+
+Measured on the live deployment (Vercel function, Neon Postgres, Gemini Flash-Lite) on 14 Dec, from input to a
+plan waiting at the human gate: **8.5 s and 12.2 s** for the two incidents in the store, with 7 model calls each.
+The 30-scenario eval on the free model tier had a median of 22 s, because free-tier rate limits add retries.
+
+| Step | Mean per call | Why it is that fast, or what bounds it |
+|---|---|---|
+| Evidence package | 0.03 s | Computed by code before any model runs, so the page shows evidence at once |
+| Router and log analyst | 2.5 s and 2.2 s | Run in parallel: the pair costs one call's time, not two |
+| Runbook retriever | 1.3 s | At most `MAX_TOOL_STEPS` searches; the index is in memory |
+| Fix proposer | 2.2 s | One call per round, at most three rounds |
+| Policy engine | under 1 ms | Code, not a model |
+| Verifier | 0.6 s | Small structured output |
+
+What keeps it bounded: a call budget per incident, a timeout and bounded retries per call, a fallback provider
+chain, at most three read-only probes, and a small fast model by default. Every trace event is streamed to the
+page as it happens, so the engineer reads the diagnosis while the plan is still being drafted. The next step
+for latency would be starting the runbook search from the evidence package while the analyst is still running.
+
 ## Scaling path
 
 Measured today (`scripts/load_test.py`, simulated 600 ms per model call): 1, 4 and 12 concurrent incidents give

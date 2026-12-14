@@ -83,7 +83,7 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   Under load the orchestrator scales linearly: 12 concurrent incidents run at 198 per minute with flat p95 latency.
 - **Standard plumbing.** Each run exports as OpenTelemetry spans (GenAI semantic conventions). Prometheus
   Alertmanager webhooks are accepted as input, and CI runs the suite on every push.
-- **Measured, not claimed.** 81 offline tests, plus a 30-scenario eval on the real model (18 incidents, 10
+- **Measured, not claimed.** 89 offline tests, plus a 30-scenario eval on the real model (18 incidents, 10
   prompt-injection variants, a do-nothing case and an escalate case): **56 of 60 runs passed**, no run produced an
   action outside the catalog, and the approved plan brought the broken live service back in **18 of 18** cases.
   The four failures are listed with their causes, and the two real weaknesses they exposed are now blocked in code.
@@ -228,7 +228,7 @@ Settings that turn the demo into a deployment:
 ## Test
 
 ```bash
-uv run pytest                                   # 81 tests (3 need TEST_DATABASE_URL, a Postgres), offline, about 3 s; includes the eval gate
+uv run pytest                                   # 89 tests (3 need TEST_DATABASE_URL, a Postgres), offline, about 3 s; includes the eval gate
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 10 --out eval_results_v3.json   # 30 scenarios x 2, real model (about 420 model calls)
 ```
 
