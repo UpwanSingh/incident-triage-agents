@@ -71,7 +71,7 @@ def main(base: str, out: str) -> int:
         text = window(files[case["file"]], case["around"], case["lines"])
         t0 = time.time()
         final = None
-        for attempt in range(3):
+        for _attempt in range(3):
             with c.stream("POST", "/api/incidents/stream", json={"input": text}) as r:
                 if r.status_code == 429:  # the demo's per-IP rate limit: wait and try again
                     time.sleep(65)
