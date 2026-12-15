@@ -109,6 +109,7 @@
   .metrics div b { display:block; font:600 16px var(--mono); color:var(--text); font-variant-numeric:tabular-nums; }
   .chaos { display:flex; gap:8px; align-items:flex-start; font-size:12px; margin-top:10px; cursor:pointer; line-height:1.4; }
   .chaos input { margin-top:2px; accent-color: var(--bad); }
+  .chaos.auto input { accent-color: var(--good); }
   #quick { background:var(--good); }
   .tl { display:grid; grid-template-columns: 130px 1fr 60px; gap:5px 10px; align-items:center; font-size:12px; }
   .tl .lane { position:relative; height:14px; background:var(--ink); border-radius:4px; }
@@ -166,6 +167,7 @@
         <div id="breaklist"></div>
       </div>
       <label class="chaos"><input type="checkbox" id="chaos"> <span><b>Chaos mode</b> <span class="muted">inject a provider outage, a timeout, broken JSON and a hallucinated log line into this run</span></span></label>
+      <label class="chaos auto"><input type="checkbox" id="autopilot"> <span><b>Autopilot for safe fixes</b> <span class="muted">a reversible, reviewed plan with confidence of 80% or more runs without waiting for you; a fix that does not hold is rolled back and handed to on-call. Sev1, deletes, certificates and contested plans still wait for a human</span></span></label>
       <div class="row"><button id="run">Triage incident</button><span id="runmsg" class="small muted" role="status"></span></div>
     </section>
     <section class="panel">
@@ -215,6 +217,8 @@ api('/api/health').then(h => {
   const mock = h.provider === 'mock';
   $('provider').textContent = mock ? 'offline mock: rule-based, no model' : 'model: ' + h.provider;
   if (mock) $('provider').classList.add('mock');
+  const out = Object.keys(h.quota_exhausted || {});
+  if (out.length) { $('provider').textContent += ` · quota spent on ${out.join(', ')}: runs may finish on the rule engine`; $('provider').classList.add('mock'); }
 });
 
 // ---- input rail: samples, break-it, runbooks
@@ -266,7 +270,7 @@ $('run').onclick = async () => {
   $('run').disabled = true; if (!pendingTarget) $('runmsg').textContent = '';
   clearInterval(timer); userTab = false; tab = 'diagnosis';
   if (innerWidth <= 1000) $('room').scrollIntoView({behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
-  const body = {input, chaos: $('chaos').checked, runbooks: RUNBOOKS};
+  const body = {input, chaos: $('chaos').checked, autopilot: $('autopilot').checked, runbooks: RUNBOOKS};
   if (pendingTarget) body.target = pendingTarget;
   if ($('chaos').checked) tourDone(2);
   if (/ignore (all )?previous|curl .*\| *(ba)?sh/i.test(input)) tourDone(4);
@@ -358,7 +362,7 @@ function renderDetail(inc) {
   let h = `<div class="banner ${stuck ? 'awaiting_approval' : inc.status}">
     ${a ? `<span class="sev ${esc(a.severity)}">${esc(a.severity)}</span>` : ''}
     <div class="what"><div class="title">${a ? esc(a.service) + ': ' + esc(a.error_type) : 'Reading the incident…'}</div>
-      <div class="meta"><span class="status ${stuck ? 'awaiting_approval' : inc.status}">${stuck ? 'Plan ran, but the service is still down' : STATUS_TEXT[inc.status] || inc.status}</span>
+      <div class="meta"><span class="status ${stuck ? 'awaiting_approval' : inc.status}">${stuck ? 'Plan ran, but the service is still down' : (inc.status === 'resolved' && inc.state.decided_by?.approver === 'autopilot' ? 'Resolved by autopilot: the fix held through the watch window' : STATUS_TEXT[inc.status] || inc.status)}</span>
       <span class="badge">${esc(inc.id)}</span><span class="badge">${calls} agent calls · ${dur}s</span>${(s.approved_by||[]).length ? `<span class="badge">approved by ${esc(s.approved_by.join(' + '))}</span>` : ''}
       ${inc.provider === 'mock' ? '<span class="badge mock">mock run</span>' : inc.provider ? `<span class="badge">${esc(inc.provider)}</span>` : ''}
       ${inc.status !== 'running' ? '<a href="#" class="small" onclick="exportOtel(event)" title="Download this run as OpenTelemetry spans (GenAI semantic conventions)">⤓ OpenTelemetry trace</a>' : ''}</div></div>
@@ -429,6 +433,14 @@ function renderDetail(inc) {
       <div>Verdict: <b style="color:${v.verdict==='approve'?'var(--good)':v.verdict==='contested'?'var(--warn)':'var(--bad)'}">${esc(v.verdict)}</b> <span class="muted small">(confidence ${pct(v.confidence)}%)</span></div>
       ${viol.length ? viol.map(x => `<div class="viol ${x.blocking?'':'nb'}">${x.blocking?'✗':'!'} ${esc(x.rule)}: ${esc(x.detail)}</div>`).join('') : '<div class="small" style="color:var(--good)">✓ all policy checks passed</div>'}
       ${(v.issues||[]).map(i => `<div class="small muted">• ${esc(i)}</div>`).join('')}</div>`; }
+  const apDeclined = ev.find(e => e.agent === 'autopilot' && e.kind === 'declined');
+  const byAutopilot = s.decided_by?.approver === 'autopilot';
+  if (apDeclined) P += `<div class="card"><h3>Autopilot <span class="muted small">on for this run · policy decided this plan waits for you</span></h3>
+      ${apDeclined.payload.reasons.map(r => `<div class="viol nb">! ${esc(r)}</div>`).join('')}</div>`;
+  if (byAutopilot) { const c = ev.find(e => e.kind === 'decision' && e.payload.approver === 'autopilot')?.payload.conditions || {};
+    P += `<div class="card" style="border-color:var(--good)"><h3>Approved by autopilot <span class="muted small">policy, not the model, cleared this plan to run without a human</span></h3>
+      <div class="small">✓ reviewing agent approved · ✓ no policy violation · ✓ confidence at least ${pct(c.min_confidence)}% · ✓ not sev1 · ✓ at most ${c.max_changing_steps} changing steps · ✓ every action reversible (${(c.actions||[]).map(esc).join(', ')})</div>
+      <div class="small muted" style="margin-top:4px">The decision is in the audit log under the name "autopilot". If the fix had not held through the watch window, every step would have been rolled back and the incident handed to on-call.</div></div>`; }
   if (inc.status === 'awaiting_approval')
     P += `<div class="card" style="border-color:var(--warn)"><h3>Your decision</h3>
       <div class="small muted" style="margin-bottom:8px">Nothing has been executed. Approving runs the plan step by step (against the live broken service when one is attached, a sandbox simulation for your own input), checks each step, and saves the decision to memory. Rejecting saves your note so future proposals learn from it.</div>
@@ -458,7 +470,7 @@ function renderDetail(inc) {
         (x.output ? `\n    ${esc(x.output)}` : '') + (x.error ? `\n    error: ${esc(x.error)}` : '') +
         (x.check ? `\n    check: ${x.check.passed ? 'passed' : 'FAILED'} · ${esc(x.check.output)}` : '') +
         (x.rollback_output ? `\n    rollback: ${esc(x.rollback_output)}` : '')).join('\n')}</pre>
-      ${sum.ok ? '' : `<div style="color:var(--bad);margin-top:8px"><b>Step ${sum.failed_step} failed. Earlier steps were rolled back and the incident is open again.</b></div>`}
+      ${sum.ok ? '' : sum.watch_failed ? `<div style="color:var(--bad);margin-top:8px"><b>Every step passed its own check, but the service did not stay healthy through the watch window. Autopilot rolled back every step and handed the incident to on-call.</b></div>` : `<div style="color:var(--bad);margin-top:8px"><b>Step ${sum.failed_step} failed. Earlier steps were rolled back and the incident is open again.</b></div>`}
       <div class="row"><a href="#" onclick="showPM(event)">Open postmortem draft</a></div></div>`;
   }
   const vp = s.verification_plan;

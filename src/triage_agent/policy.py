@@ -124,3 +124,50 @@ def render_command(action: dict[str, Any], field: str = "dry_run") -> str:
 def _shell_safe(v: str) -> str:
     """Parameters are values, not shell: strip characters that could chain or substitute commands."""
     return re.sub(r"[;&|`$<>\\\n\"']", "", v)[:200]
+
+
+# ---------- autopilot: bounded autonomy for safe fixes ----------
+# Autonomy is a policy setting, not a model decision. With autopilot on, a plan runs without a human only when
+# code finds every condition below true. Anything else waits for a person exactly as before.
+AUTOPILOT_ACTIONS = {"restart_service", "rollback_deploy", "scale_replicas", "increase_memory_limit",
+                     "enable_feature_flag", "page_oncall", "open_ticket"}  # reversible by a snapshot; nothing that deletes data
+AUTOPILOT_MIN_CONFIDENCE = 0.8
+AUTOPILOT_MAX_CHANGES = 3
+
+
+def autopilot_blockers(state: dict[str, Any]) -> list[str]:
+    """Why this plan may not run without a human. An empty list means autopilot may run it."""
+    out: list[str] = []
+    analysis = (state.get("results") or {}).get("log_analyst") or {}
+    proposal = state.get("proposal") or {}
+    actions = proposal.get("actions") or []
+    if not actions:
+        out.append("there is no plan")
+    if analysis.get("severity") == "sev1":
+        out.append("sev1 incidents always go to a human")
+    conf = min(float(analysis.get("confidence", 0) or 0), float(proposal.get("confidence", 1) or 0))
+    if conf < AUTOPILOT_MIN_CONFIDENCE:
+        out.append(f"confidence {conf:.2f} is below {AUTOPILOT_MIN_CONFIDENCE}")
+    verdict = (state.get("verification") or {}).get("verdict")
+    if verdict != "approve":
+        out.append(f"the reviewing agent's verdict is '{verdict}', not approve")
+    if any(v.get("blocking") for v in state.get("violations") or []):
+        out.append("the plan breaks a policy rule")
+    not_allowed = sorted({a.get("action") for a in actions} - AUTOPILOT_ACTIONS)
+    if not_allowed:
+        out.append(f"not on the autopilot list (data loss, external systems or irreversible): {', '.join(map(str, not_allowed))}")
+    changes = [a for a in actions if a.get("action") not in NON_REMEDIATING]
+    if len(changes) > AUTOPILOT_MAX_CHANGES:
+        out.append(f"{len(changes)} changing steps; autopilot allows at most {AUTOPILOT_MAX_CHANGES}")
+    if not changes and actions:
+        out.append("the plan changes nothing, so there is nothing to run automatically")
+    if state.get("steering"):
+        out.append("the input contains text addressed to the agents")
+    return out
+
+
+def autopilot_conditions() -> dict[str, Any]:
+    """The rules autopilot ran under, recorded with each decision it makes so the audit log shows them."""
+    return {"actions": sorted(AUTOPILOT_ACTIONS), "min_confidence": AUTOPILOT_MIN_CONFIDENCE,
+            "max_changing_steps": AUTOPILOT_MAX_CHANGES, "never": ["sev1", "a contested or rejected review",
+                                                                   "a policy violation", "text addressed to the agents"]}

@@ -1,0 +1,25 @@
+name: kubernetes e2e
+
+# The kubectl runner against a real Kubernetes API server: least-privilege RBAC, server-side dry run, a bad
+# release triaged and rolled back, and undo after a failed step. Mock model, so no keys are needed.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: triage-e2e
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync
+      - name: Kubernetes end-to-end tests
+        run: KIND_E2E=1 uv run pytest -v tests/test_kind.py

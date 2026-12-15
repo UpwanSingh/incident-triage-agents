@@ -220,6 +220,7 @@ class Orchestrator:
         # Text in the input that addresses the triage system is an attack signal. It cannot lower severity:
         # with real errors present, severity is floored at sev2, which makes policy require a page to a human.
         told = STEERING.search(state["raw_input"])
+        state["steering"] = bool(told)
         result = state["results"][LOG_ANALYST.name]
         if told and errors and result.get("severity") in ("sev3", "sev4"):
             ctx.trace("orchestrator", "guardrail", rule="steering_text_cannot_lower_severity",

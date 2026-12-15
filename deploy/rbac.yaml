@@ -1,0 +1,25 @@
+# Least privilege for the app's kubectl runner (RUNNER=kubectl). One namespace, deployments only, no delete,
+# no create, no secrets. Tested on a real API server in CI (tests/test_kind.py).
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: incident-triage, namespace: shop}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: incident-triage, namespace: shop}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "patch"]          # set resources, rollout restart / undo, rollout status
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "patch", "update"]                  # kubectl scale
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]                    # rollout undo finds the previous release; rollout status
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: incident-triage, namespace: shop}
+subjects: [{kind: ServiceAccount, name: incident-triage, namespace: shop}]
+roleRef: {kind: Role, name: incident-triage, apiGroup: rbac.authorization.k8s.io}

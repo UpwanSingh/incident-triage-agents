@@ -383,3 +383,9 @@ def providers_from_env() -> list[Provider]:
         except (RuntimeError, KeyError) as e:  # missing key: skip it, keep the rest of the chain
             print(f"[llm] skipping provider {k.strip()!r}: {e}", flush=True)
     return providers or [_one("mock")]
+
+
+def open_circuits() -> dict[str, int]:
+    """Providers this process is skipping because their quota is spent, with seconds until it is tried again."""
+    now = time.time()
+    return {name: int(until - now) for name, until in _OPEN_UNTIL.items() if until > now}

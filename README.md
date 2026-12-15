@@ -18,7 +18,7 @@ If a step had failed, the earlier ones would have been rolled back.
 | A step fails halfway | Left half-applied | Executor stops and **rolls back** earlier steps in reverse order |
 | Who can run things | The agent, on its own | Nobody without a **human approval**; over **MCP** other agents get no approve tool |
 | Evidence | Model's summary | Verbatim log lines, checked by code; invented lines are removed |
-| Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained, then **22 of 22** injection runs after the fixes; **18 of 18** broken services recovered; 64 offline tests; chaos mode you can trigger live |
+| Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained, then **22 of 22** injection runs after the fixes; **18 of 18** broken services recovered; 89 offline tests; chaos mode you can trigger live |
 
 Small dev teams get paged with a wall of logs and no SRE on staff. This system does the first
 15 minutes of incident response: read the logs, work out what broke, look up how the team fixed it last time,
@@ -67,7 +67,7 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
 - **Failure handling you can watch.** Tick **Chaos mode** and a real run gets a provider outage, a timeout, an
   invented log line and broken JSON injected into it. The page lists each fault and how it was recovered.
 - **Cost and time per run.** Every incident shows an agent timeline with per-call latency, tokens and estimated cost
-  (about $0.003 per incident at paid Gemini prices; $0 on the free tier).
+  (about $0.004 per incident at paid Gemini prices; $0 on the free tier).
 - **A tool for other agents (MCP).** The triage team is also a Model Context Protocol server at `/mcp`, so Claude,
   Cursor or an on-call bot can hand it an alert and get back a diagnosis and a policy-checked plan. There is no
   approve tool: an agent calling agents still cannot get past the human.

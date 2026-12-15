@@ -1,0 +1,26 @@
+name: live smoke test
+
+# Walks the judge path (docs/JUDGING.md) on the live deployment every morning, so an outage, an expired key or a
+# spent model quota shows up as a failed run (GitHub emails the repository owner) before a judge sees it.
+on:
+  schedule:
+    - cron: "30 2 * * *"  # 08:00 IST daily
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Deployment to test"
+        default: "https://incident-triage-agents.vercel.app"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync
+      - name: Judge path on the live site
+        run: uv run python scripts/smoke_live.py "${{ inputs.url || 'https://incident-triage-agents.vercel.app' }}"

@@ -45,18 +45,12 @@ silently block incident response, and cannot wave one through either: policy sti
 
 ## Running against a real cluster
 
-`RUNNER=kubectl` sends approved steps to kubectl. Give the app a service account bound to this Role and nothing
-else:
-
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata: {name: incident-triage, namespace: shop}
-rules:
-  - apiGroups: ["apps"]
-    resources: ["deployments", "deployments/scale"]
-    verbs: ["get", "patch"]
-```
+`RUNNER=kubectl` sends approved steps to kubectl. Give the app the service account in
+[deploy/rbac.yaml](../deploy/rbac.yaml) and nothing else: one namespace, deployments only, no create, no delete,
+no secrets. The first version of this Role (get and patch on deployments) was too small: `rollout undo` and
+`rollout status` also read replica sets. The Kubernetes end-to-end job found that on a real API server, and it
+now checks on every push that the Role allows each catalog action and refuses deletes, secrets, creates and
+other namespaces (`tests/test_kind.py`, run in a kind cluster by `.github/workflows/kind.yml`).
 
 Changes are sent with `--dry-run=server` until `KUBECTL_APPLY=1` is set.
 

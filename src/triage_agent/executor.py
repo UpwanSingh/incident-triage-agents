@@ -31,8 +31,12 @@ def dry_run(plan: dict[str, Any]) -> list[dict[str, Any]]:
     return steps
 
 
-def execute(plan: dict[str, Any], runner) -> dict[str, Any]:
-    """Apply the plan step by step. Stop at the first failure and undo earlier steps, newest first."""
+def execute(plan: dict[str, Any], runner, holds=None) -> dict[str, Any]:
+    """Apply the plan step by step. Stop at the first failure and undo earlier steps, newest first.
+
+    `holds`, when given, is called after the last step: it watches the service and returns False if the fix
+    did not hold. Then every step is undone, as if the last one had failed. Autopilot uses it, because with no
+    human at the keyboard a fix that only looked right for a moment must not be left in place."""
     steps = dry_run(plan)
     actions = plan.get("actions", [])
     done: list[tuple[dict, dict, Any]] = []
@@ -51,6 +55,9 @@ def execute(plan: dict[str, Any], runner) -> dict[str, Any]:
         except Exception as e:  # a runner may fail in any way; the plan must still end in a known state
             step["status"], step["error"], failed_at = "failed", str(e), step["step"]
             break
+    watch_failed = False
+    if failed_at is None and holds is not None and done and not holds():
+        watch_failed, failed_at = True, len(steps) + 1  # every step was applied and checked; undo them all
     if failed_at is not None:
         for step in steps[failed_at:]:
             step["status"] = "skipped"
@@ -60,8 +67,11 @@ def execute(plan: dict[str, Any], runner) -> dict[str, Any]:
                 continue
             step["rollback_output"] = runner.undo(a["action"], a.get("params") or {}, token)
             step["status"] = "rolled_back"
+            if watch_failed:
+                step["error"] = "the fix did not hold through the watch window"
     symptom = runner.symptom() if failed_at is None and hasattr(runner, "symptom") else None
-    return {"mode": getattr(runner, "mode", "sandbox simulation"), "ok": failed_at is None, "failed_step": failed_at, "steps": steps,
+    return {"mode": getattr(runner, "mode", "sandbox simulation"), "ok": failed_at is None,
+            "failed_step": None if watch_failed else failed_at, "watch_failed": watch_failed, "steps": steps,
             "symptom": symptom}
 
 

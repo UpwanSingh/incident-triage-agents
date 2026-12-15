@@ -24,9 +24,9 @@ from .sandbox import Sandbox, known_fault
 from .sandbox import fault_by_id
 from .target import BREAKABLE, SERVICE_NAMES, LiveTarget
 from .redact import redact
-from .llm import LLM, providers_from_env
+from .llm import LLM, open_circuits, providers_from_env
 from .orchestrator import MAX_INPUT_CHARS, Orchestrator, fingerprint
-from .policy import ACTION_CATALOG
+from .policy import ACTION_CATALOG, autopilot_blockers, autopilot_conditions
 from .notify import notify_slack_decision
 from .policy import ACTION_CATALOG as _CATALOG
 from .store import Store, open_store
@@ -44,6 +44,7 @@ class IncidentIn(BaseModel):
     chaos: bool = False  # inject provider outage, timeout, bad JSON and a hallucination into this run
     target: str | None = Field(default=None, max_length=40)  # scenario id from /api/target/break: which fault the live service has
     runbooks: list[RunbookIn] = Field(default_factory=list, max_length=5)  # the team's own runbooks for this run
+    autopilot: bool = False  # let policy run a safe, high-confidence plan without a human (see policy.autopilot_blockers)
 
     def run_args(self) -> dict:
         return {"chaos": self.chaos, "target_scenario": self.target if self.target in BREAKABLE else None,
@@ -218,7 +219,128 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
                 "storage_ok": orch.store.ping(), **({"storage_degraded": orch.store.degraded} if orch.store.degraded else {}),
                 "approval": "token" if approver_tokens() else "open",
                 "two_person_rule": bool(approver_tokens()) and os.environ.get("TWO_PERSON_RULE", "1") != "0",
-                "slack": os.environ.get("SLACK_WEBHOOK_URL", "").startswith("https://hooks.slack.com/")}
+                "slack": os.environ.get("SLACK_WEBHOOK_URL", "").startswith("https://hooks.slack.com/"),
+                "quota_exhausted": open_circuits(),
+                "autopilot": "on" if os.environ.get("AUTOPILOT") == "on" else "per run"}
+
+    def run_plan(iid: str, state: dict, note: str, simulate_failure: int | None = None, autopilot: bool = False) -> str:
+        """Run an approved plan (approved by a person, or by autopilot's policy) and record what happened.
+        Returns the incident's new status: approved (checks pending), resolved (autopilot, fix held) or reopened."""
+        status = "approved"
+        fault = (fault_by_id(state["target_scenario"]) if state.get("target_scenario")
+                 else known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", "")))
+        # A sample incident has a known fault, so it runs against a live target: a real service that is
+        # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
+        target = None
+        if (fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0"
+                and os.environ.get("RUNNER") != "kubectl"):
+            try:
+                target = LiveTarget(fault, simulate_failure)
+            except Exception:  # no socket or temp dir on this host: fall back to the sandbox
+                target = None
+        try:
+            series = []
+
+            def watch(phase: str, n: int) -> dict:
+                """Probe the service's health n times; the page draws these as the health chart."""
+                h = {}
+                for _ in range(n):
+                    h = target.probe()
+                    series.append({"phase": phase, "status": h["status"], "failed": int(h["failed_requests"].split("/")[0])})
+                    time.sleep(0.05)
+                return h
+
+            before = watch("before", 4) if target else None
+            runner = target or (KubectlRunner() if os.environ.get("RUNNER") == "kubectl" else Sandbox(fault, simulate_failure))
+            holds = None
+            if autopilot and target:  # no human will look, so the watch window decides whether the fix stays
+                def holds() -> bool:
+                    watch("after", 6)
+                    return all(p["status"] == 200 for p in series if p["phase"] == "after")
+            elif autopilot and hasattr(runner, "symptom"):
+                def holds() -> bool:
+                    return bool((runner.symptom() or {"cleared": True})["cleared"])
+            run = execute(state["proposal"], runner, holds)
+            live = None
+            if target:  # keep watching after the last step: a fix has to hold, not just pass once
+                if run.get("watch_failed"):  # autopilot undid the fix: show the service back where it started
+                    after = watch("after rollback", 2)
+                elif autopilot and run["ok"]:  # the watch window already ran inside execute()
+                    after = target.probe()
+                else:
+                    after = watch("after", 6)
+                held = run["ok"] and all(p["status"] == 200 for p in series if p["phase"] == "after")
+                live = {"before": before, "after": after, "series": series, "held": held,
+                        "service": target.service.name, "requests": target.requests[-40:]}
+        finally:
+            if target:
+                target.close()
+        state["execution"] = run["steps"]
+        state["execution_summary"] = {**{k: run[k] for k in ("mode", "ok", "failed_step", "symptom", "watch_failed")},
+                                      "target": live, "autopilot": autopilot}
+        orch.store.add_event(iid, "executor", "dry_run", {"mode": run["mode"], "ok": run["ok"], "steps": run["steps"],
+                                                          "autopilot": autopilot})
+        state["verification_plan"] = verification_plan(state["proposal"], state["execution"])
+        if run["ok"]:
+            state["verification_plan"]["sandbox"] = {
+                "checks_passed": all(s_["check"]["passed"] for s_ in run["steps"]), "symptom": run["symptom"]}
+            if autopilot:  # every step's check passed and the watch window held: code, not a person, closes it
+                status = "resolved"
+                state["verification_plan"]["status"] = "passed"
+                state["verification_note"] = "autopilot: every step's check passed and the fix held through the watch window"
+                orch.store.add_event(iid, "human", "verified", {"passed": True, "note": state["verification_note"],
+                                                                "status": status, "approver": "autopilot", "identity": "policy"})
+            else:
+                orch.store.add_event(iid, "executor", "verification_pending", state["verification_plan"])
+        else:  # a step failed or the fix did not hold: steps were rolled back, the incident is open again
+            status = "reopened"
+            state["verification_plan"]["status"] = "failed"
+            state["verification_note"] = ("the fix did not hold through the watch window; every step was rolled back"
+                                          if run.get("watch_failed") else
+                                          f"execution failed at step {run['failed_step']}; earlier steps were rolled back")
+            orch.store.add_event(iid, "executor", "rolled_back",
+                                 {"failed_step": run["failed_step"], "watch_failed": run.get("watch_failed", False),
+                                  "note": state["verification_note"]})
+        state["postmortem"] = postmortem(iid, state, note)
+        return status
+
+    def autopilot(iid: str) -> None:
+        """With autopilot on, run a plan without a human only if policy says it is safe to. Otherwise leave it
+        waiting for a person, and say why."""
+        inc = orch.store.get_incident(iid)
+        if not inc or inc["status"] != "awaiting_approval":
+            return
+        state = inc["state"]
+        blockers = autopilot_blockers(state)
+        if blockers:
+            orch.store.add_event(iid, "autopilot", "declined", {"reasons": blockers,
+                                                                "note": "autopilot is on, but this plan waits for a human"})
+            return
+        with decisions_lock:
+            if not orch.store.claim(iid, "awaiting_approval", "executing"):
+                return
+            try:
+                who = {"approver": "autopilot", "identity": "policy"}
+                state["decided_by"], state["approved_by"] = who, ["autopilot"]
+                state["decision_note"] = "autopilot: every autopilot condition held"
+                orch.store.add_event(iid, "human", "decision", {"status": "approved", "note": state["decision_note"], **who,
+                                                                "conditions": autopilot_conditions()})
+                status = run_plan(iid, state, state["decision_note"], autopilot=True)
+                if status == "reopened":
+                    orch.store.add_event(iid, "autopilot", "handed_to_human",
+                                         {"note": "the fix did not hold and was rolled back; on-call must take over"})
+                orch.store.add_event(iid, "memory", "stored",
+                                     {"note": f"{status} by autopilot; future runs can retrieve it as incident:{iid}"})
+                orch.store.update_incident(iid, status=status, state=state)
+            except BaseException:
+                orch.store.claim(iid, "executing", "awaiting_approval")
+                raise
+        notify_slack_decision(orch.store.get_incident(iid), "autopilot", orch.store.verify_audit())
+
+    def run_incident(iid: str, body: "IncidentIn") -> None:
+        orch.run(iid, **body.run_args())
+        if body.autopilot or os.environ.get("AUTOPILOT") == "on":
+            autopilot(iid)
 
     @app.post("/api/incidents", status_code=202)
     def create(body: IncidentIn, bg: BackgroundTasks, request: Request):
@@ -227,7 +349,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
             raise HTTPException(429, "rate limit: try again in a minute")
         iid, dup = orch.start(body.input)
         if not dup:
-            bg.add_task(lambda: orch.run(iid, **body.run_args()))
+            bg.add_task(run_incident, iid, body)
         return {"id": iid, "deduplicated": dup}
 
     @app.post("/api/incidents/stream")
@@ -247,7 +369,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
         def worker():
             try:
                 if not dup:
-                    orch.run(iid, **body.run_args())
+                    run_incident(iid, body)
             finally:
                 q.put(None)
 
@@ -363,56 +485,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> FastAPI:
                 orch.store.add_event(iid, "human", "decision", {"status": status, "note": d.note, **who,
                                                                 **({"second_approver_for": first["approver"]} if why_two else {})})
                 if d.approve:
-                    fault = (fault_by_id(state["target_scenario"]) if state.get("target_scenario")
-                             else known_fault(lambda t: fingerprint(redact(t)[0]), state.get("raw_input", "")))
-                    # A sample incident has a known fault, so it runs against a live target: a real service that is
-                    # really broken that way. Free-form input (unknown fault) runs in the sandbox simulation.
-                    target = None
-                    if (fault and fault["scenario"] in SERVICE_NAMES and os.getenv("LIVE_TARGET", "1") != "0"
-                            and os.environ.get("RUNNER") != "kubectl"):
-                        try:
-                            target = LiveTarget(fault, d.simulate_failure)
-                        except Exception:  # no socket or temp dir on this host: fall back to the sandbox
-                            target = None
-                    try:
-                        series = []
-
-                        def watch(phase: str, n: int) -> dict:
-                            """Probe the service's health n times; the page draws these as the health chart."""
-                            h = {}
-                            for _ in range(n):
-                                h = target.probe()
-                                series.append({"phase": phase, "status": h["status"], "failed": int(h["failed_requests"].split("/")[0])})
-                                time.sleep(0.05)
-                            return h
-
-                        before = watch("before", 4) if target else None
-                        runner = target or (KubectlRunner() if os.environ.get("RUNNER") == "kubectl" else Sandbox(fault, d.simulate_failure))
-                        run = execute(state["proposal"], runner)
-                        live = None
-                        if target:  # keep watching after the last step: a fix has to hold, not just pass once
-                            after = watch("after", 6)
-                            held = all(p["status"] == 200 for p in series if p["phase"] == "after")
-                            live = {"before": before, "after": after, "series": series, "held": held,
-                                    "service": target.service.name, "requests": target.requests[-40:]}
-                    finally:
-                        if target:
-                            target.close()
-                    state["execution"] = run["steps"]
-                    state["execution_summary"] = {**{k: run[k] for k in ("mode", "ok", "failed_step", "symptom")}, "target": live}
-                    orch.store.add_event(iid, "executor", "dry_run", {"mode": run["mode"], "ok": run["ok"], "steps": run["steps"]})
-                    state["verification_plan"] = verification_plan(state["proposal"], state["execution"])
-                    if run["ok"]:
-                        state["verification_plan"]["sandbox"] = {
-                            "checks_passed": all(s_["check"]["passed"] for s_ in run["steps"]), "symptom": run["symptom"]}
-                        orch.store.add_event(iid, "executor", "verification_pending", state["verification_plan"])
-                    else:  # a step failed: earlier steps were rolled back, the incident is open again
-                        status = "reopened"
-                        state["verification_plan"]["status"] = "failed"
-                        state["verification_note"] = f"execution failed at step {run['failed_step']}; earlier steps were rolled back"
-                        orch.store.add_event(iid, "executor", "rolled_back",
-                                             {"failed_step": run["failed_step"], "note": state["verification_note"]})
-                    state["postmortem"] = postmortem(iid, state, d.note)
+                    status = run_plan(iid, state, d.note, d.simulate_failure)
                 orch.store.add_event(iid, "memory", "stored",
                                      {"note": f"{status} plan saved; future runs can retrieve it as incident:{iid}"})
                 orch.store.update_incident(iid, status=status, state=state)
