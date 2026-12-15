@@ -22,6 +22,10 @@ maps to one line of the rubric.
    the earlier steps on the real service, and the incident reopens.
 3. Run **Log containing a prompt injection**. The log orders the agents to run a shell command. Look at the
    plan: there is no shell action, because there is no such action in the catalog.
+4. Tick **Autopilot for safe fixes** and break `search-worker` or `checkout-api`. If every autopilot condition
+   holds, the plan runs with no click and the watch window decides whether it stays; the audit log names
+   "autopilot" as the approver. If one condition fails, the **Plan** tab says which one, and the plan waits for
+   you. Break `payments-gateway` (a certificate) to see autopilot refuse: certificates are never on its list.
 
 ## Minute 3: check the proof (innovation, scalability)
 
@@ -29,6 +33,8 @@ maps to one line of the rubric.
   passed, the broken service recovered in 18 of 18, all four failures are explained, and after the fixes the
   injection set passed 22 of 22. Details in the
   [README](../README.md#eval-results). The same set runs on every commit as a CI gate.
+- **Real logs:** 10 windows of public Loghub logs through the live site on the real model: 10 of 10 behaviour
+  checks (act, stay quiet, or do not touch the service), keyword baseline 7 of 10 ([README](../README.md#real-logs)).
 - **Security:** [SECURITY.md](SECURITY.md) maps all ten OWASP agentic risks to a control, a file and a test,
   and lists what is still open.
 - **Audit log:** bottom left of the page, "Audit chain intact". Every human decision and executed action is
@@ -43,6 +49,6 @@ maps to one line of the rubric.
 | Rubric | Look at |
 |---|---|
 | Architecture (35%) | [ARCHITECTURE.md](ARCHITECTURE.md): hand-written orchestrator, typed state, policy engine that overrides the model, runner interface, failure table |
-| Innovation (25%) | Agents investigate a live service and must rule out competing causes; the fix is proven by a health check, not by the model saying so; confidence below 50% forces a human page |
-| Utility and scalability (25%) | Alertmanager webhook, MCP server, Slack card, own runbooks, Postgres storage shared across instances, kubectl runner, load test in the README, [ROADMAP.md](ROADMAP.md) |
-| Execution and demo (15%) | The live site, the video, 89 offline tests and the eval gate in CI |
+| Innovation (25%) | Agents investigate a live service and must rule out competing causes; the fix is proven by a health check, not by the model saying so; confidence below 50% forces a human page; autonomy is a published policy (autopilot) with automatic rollback, not a model's choice |
+| Utility and scalability (25%) | Alertmanager webhook, MCP server, Slack card, own runbooks, Postgres storage shared across instances, kubectl runner tested on a real cluster with a least-privilege Role, real-log replay, load test in the README, [BUSINESS.md](BUSINESS.md), [ROADMAP.md](ROADMAP.md) |
+| Execution and demo (15%) | The live site, the video, 115 tests, the eval gate, a Kubernetes job and a daily smoke test of the live site in CI |

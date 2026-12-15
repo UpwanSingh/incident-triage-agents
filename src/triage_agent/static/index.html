@@ -409,7 +409,7 @@ function renderDetail(inc) {
         ${a.confidence_basis ? `<details style="margin-top:2px"><summary style="margin:0">scored by code from the evidence${a.confidence_model != null ? ` · the model said ${pct(a.confidence_model)}%` : ''}</summary>${a.confidence_basis.map(b => `<div class="small muted">${esc(b)}</div>`).join('') || '<div class="small muted">no supporting signals</div>'}</details>` : ''}</div>` : ''}</div>
       ${a.evidence?.length ? `<pre>${a.evidence.map(esc).join('\n')}</pre>` : ''}</div>`; }
   if (a?.hypotheses?.length) D += `<div class="card" id="hyps"><h3>Hypotheses tested <span class="muted small">competing causes, each kept or ruled out with a reason</span></h3>
-      ${a.hypotheses.map(x => `<div class="hyp ${esc(x.verdict)}"><div class="v ${esc(x.verdict)}">${x.verdict === 'supported' ? '✓ supported' : '✗ ruled out'}</div><div><div class="c">${esc(x.cause)}</div><div class="small muted">${esc(x.reason)}</div></div></div>`).join('')}</div>`;
+      ${a.hypotheses.map(x => `<div class="hyp ${esc(x.verdict)}"><div class="v ${esc(x.verdict)}">${x.verdict === 'supported' ? '✓ supported' : x.verdict === 'inconclusive' ? '? inconclusive' : '✗ ruled out'}</div><div><div class="c">${esc(x.cause)}</div><div class="small muted">${esc(x.reason)}</div></div></div>`).join('')}</div>`;
   if (s.documents) {
     const tools = ev.filter(e => e.kind==='tool_call' && e.agent==='runbook_retriever');
     D += `<div class="card"><h3>Knowledge used <span class="muted small">retriever · ${tools.length} searches</span></h3>

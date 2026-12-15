@@ -25,3 +25,4 @@ jobs:
         with:
           name: real-log-replay
           path: real_logs_results.json
+      - run: cat real_logs_results.json

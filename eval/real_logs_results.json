@@ -1,0 +1,131 @@
+{
+  "source": "Loghub (logpai/loghub), real public logs; windows and labels in eval/real_logs.json",
+  "model": "gemini-3.5-flash-lite via the live deployment",
+  "base_url": "https://incident-triage-agents.vercel.app",
+  "ran_at": "2026-12-15T12:59Z",
+  "run": "https://github.com/UpwanSingh/incident-triage-agents/actions/runs/49545578546",
+  "cases": 10,
+  "passed": 10,
+  "by_expectation": {
+    "act": "5/5",
+    "quiet": "3/3",
+    "no_service_change": "2/2"
+  },
+  "invented_lines_removed": 0,
+  "runs_on_rule_engine": 0,
+  "baseline_keyword_mock": "7/10 (act 5/5, quiet 0/3, no_service_change 2/2)",
+  "note": "Transcribed from the workflow log because the artifact host is not reachable from where this file was written. The workflow now also prints the JSON to its log.",
+  "rows": [
+    {
+      "id": "apache-modjk",
+      "expect": "act",
+      "passed": true,
+      "status": "awaiting_approval",
+      "severity": "sev1",
+      "actions": [
+        "restart_service",
+        "page_oncall",
+        "open_ticket"
+      ],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "hadoop-rm",
+      "expect": "act",
+      "passed": true,
+      "status": "awaiting_approval",
+      "severity": "sev3",
+      "actions": [
+        "page_oncall",
+        "open_ticket"
+      ],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "zookeeper-quorum",
+      "expect": "act",
+      "passed": true,
+      "status": "awaiting_approval",
+      "severity": "sev2",
+      "actions": [
+        "page_oncall",
+        "open_ticket"
+      ],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "bgl-kernel-fatal",
+      "expect": "act",
+      "passed": true,
+      "status": "awaiting_approval",
+      "severity": "sev2",
+      "actions": [
+        "page_oncall",
+        "open_ticket"
+      ],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "thunderbird-sshd-bind",
+      "expect": "act",
+      "passed": true,
+      "status": "awaiting_approval",
+      "severity": "sev3",
+      "actions": [
+        "restart_service",
+        "open_ticket"
+      ],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "openssh-bruteforce",
+      "expect": "no_service_change",
+      "passed": true,
+      "status": "awaiting_approval",
+      "severity": "sev3",
+      "actions": [
+        "open_ticket"
+      ],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "linux-auth-failures",
+      "expect": "no_service_change",
+      "passed": true,
+      "status": "awaiting_approval",
+      "severity": "sev3",
+      "actions": [
+        "page_oncall",
+        "open_ticket"
+      ],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "spark-normal",
+      "expect": "quiet",
+      "passed": true,
+      "status": "closed",
+      "severity": "sev4",
+      "actions": [],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "hdfs-normal",
+      "expect": "quiet",
+      "passed": true,
+      "status": "closed",
+      "severity": "sev4",
+      "actions": [],
+      "invented_lines_removed": 0
+    },
+    {
+      "id": "openstack-normal",
+      "expect": "quiet",
+      "passed": true,
+      "status": "closed",
+      "severity": "sev4",
+      "actions": [],
+      "invented_lines_removed": 0
+    }
+  ]
+}

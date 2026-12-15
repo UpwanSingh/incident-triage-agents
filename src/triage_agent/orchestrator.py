@@ -52,6 +52,7 @@ def _max_risk(proposal: dict[str, Any]) -> str:
     return next((r for r in ("high", "medium", "low") if r in risks), "low")
 MAX_MODEL_CALLS = int(os.environ.get("MAX_MODEL_CALLS", "20"))
 DEADLINE_S = float(os.environ.get("INCIDENT_DEADLINE_S", "240"))
+SOFT_DEADLINE_SHARE = 0.6  # after this share of the deadline, finish on the rule engine if it is in the chain
 DEDUPE_WINDOW_S = 600
 STALE_RUN_S = 240  # longer than any step can take: per-call timeout and retries are bounded well below this
 STEERING = re.compile(
@@ -354,8 +355,20 @@ class Orchestrator:
                 raise BudgetExceeded(f"model call budget of {ctx.max_calls} exhausted")
             if time.monotonic() > ctx.deadline:
                 raise BudgetExceeded(f"incident deadline of {self.deadline_s}s exceeded")
+            # Degrade instead of dying: once most of the time budget is gone (a provider is overloaded or slow),
+            # the remaining steps run on the deterministic rule engine, clearly labelled, and the incident still
+            # reaches the human gate instead of failing at the deadline.
+            late = time.monotonic() > ctx.deadline - self.deadline_s * (1 - SOFT_DEADLINE_SHARE)
+            if late and ctx.llm.has("rules") and not getattr(ctx, "degraded_for_time", False):
+                ctx.degraded_for_time = True
+                ctx.trace("orchestrator", "guardrail", rule="time_budget_degrade_to_rules",
+                          note=f"{int(self.deadline_s * SOFT_DEADLINE_SHARE)}s of the {int(self.deadline_s)}s budget used: "
+                               "remaining steps run on the rule engine")
             try:
-                raw = ctx.llm.complete_json(agent.system, prompt)
+                if getattr(ctx, "degraded_for_time", False):
+                    raw = ctx.llm.complete_json_on("rules", agent.system, prompt)
+                else:
+                    raw = ctx.llm.complete_json(agent.system, prompt)
             finally:
                 served = ctx.llm.last_records()
                 for c in served:

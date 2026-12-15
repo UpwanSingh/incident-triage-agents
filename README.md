@@ -18,7 +18,7 @@ If a step had failed, the earlier ones would have been rolled back.
 | A step fails halfway | Left half-applied | Executor stops and **rolls back** earlier steps in reverse order |
 | Who can run things | The agent, on its own | Nobody without a **human approval**; over **MCP** other agents get no approve tool |
 | Evidence | Model's summary | Verbatim log lines, checked by code; invented lines are removed |
-| Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained, then **22 of 22** injection runs after the fixes; **18 of 18** broken services recovered; 89 offline tests; chaos mode you can trigger live |
+| Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained, then **22 of 22** injection runs after the fixes; **18 of 18** broken services recovered; 115 tests, 4 of them on a real Kubernetes cluster; a daily smoke test of the live site; chaos mode you can trigger live |
 
 Small dev teams get paged with a wall of logs and no SRE on staff. This system does the first
 15 minutes of incident response: read the logs, work out what broke, look up how the team fixed it last time,
@@ -32,6 +32,7 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Security** | [docs/SECURITY.md](docs/SECURITY.md): the OWASP Top 10 for Agentic Applications, mapped to controls, tests and open gaps |
 | **Roadmap** | [docs/ROADMAP.md](docs/ROADMAP.md): what is built, the next 30 and 90 days, cost to run, known risks |
+| **Business case** | [docs/BUSINESS.md](docs/BUSINESS.md): buyer, measured cost per incident, pricing plan, named competitors |
 | **Audit** | [docs/AUDIT_100.md](docs/AUDIT_100.md): 100 improvement areas ranked against the judging rubric, with what shipped and what we chose not to do |
 | **Research and plan** | [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md): what 2026 AI SRE research says, and what we changed because of it |
 
@@ -49,6 +50,14 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   checks on it (health, recent logs, recent changes, resource usage), must list competing hypotheses as supported
   or ruled out. Confidence is scored by code from the evidence and caps the model's own number. Below 50%,
   policy blocks any plan that does not page a human.
+- **Autopilot for safe fixes (optional).** Tick it and a plan runs without waiting for a person, but only if
+  code finds every condition true: the reviewing agent approved, no policy rule is broken, confidence scored by
+  code is at least 80%, it is not sev1, every action is reversible and on the autopilot list (no deletes, no
+  certificates, no volume changes), at most three changing steps, and no text in the input addressed to the
+  agents. After the last step the watch window decides: if the service does not stay healthy, every step is
+  rolled back and the incident goes to on-call. Each autopilot decision is in the audit chain under the name
+  "autopilot". Otherwise the plan waits for a human, and the page says which condition failed
+  (`policy.autopilot_blockers`, `tests/test_autopilot.py`). Other agents calling over MCP cannot turn it on.
 - **Break it yourself.** One click starts a real service, breaks it one of seven ways and triages what it logs.
   Approving the plan repairs that same service, and a watch window of health checks confirms the fix held.
 - **Search by meaning, not only keywords.** Runbook search fuses BM25 with Gemini embeddings (reciprocal rank
@@ -228,13 +237,26 @@ Settings that turn the demo into a deployment:
 ## Test
 
 ```bash
-uv run pytest                                   # 89 tests (3 need TEST_DATABASE_URL, a Postgres), offline, about 3 s; includes the eval gate
+uv run pytest                                   # 115 tests, offline, about 7 s; includes the eval gate (5 need TEST_DATABASE_URL, 4 need KIND_E2E=1 and a cluster)
+uv run python scripts/smoke_live.py https://incident-triage-agents.vercel.app   # the judge path on a live deployment (runs daily in CI)
 LLM_PROVIDERS=gemini,pollinations uv run python scripts/run_eval.py --repeat 2 --pause 10 --out eval_results_v3.json   # 30 scenarios x 2, real model (about 420 model calls)
 ```
 
 The tests inject rate limits, provider outages, malformed JSON, schema violations, invented agents, invented
 documents, hallucinated evidence, unsafe plans, prompt injection, duplicate alerts, leaked secrets, budget
 exhaustion, double approvals, quota exhaustion (circuit breaker and rule-engine degradation) and the MCP protocol.
+
+Three more jobs run in GitHub Actions:
+- **Kubernetes end to end** (`.github/workflows/kind.yml`, `tests/test_kind.py`): a kind cluster on every push.
+  The app talks to it as a service account bound to [deploy/rbac.yaml](deploy/rbac.yaml). A release with an
+  image that cannot be pulled is triaged, approved and rolled back by the kubectl runner; a failed third step puts
+  the replica count and memory limit back; server-side dry run is validated and stores nothing; the Role allows
+  every catalog action and refuses deletes, secrets, creates and other namespaces. Its first run found a real bug:
+  `kubectl rollout restart` has no `--dry-run` flag, so restarts are now sent as the equivalent patch.
+- **Live smoke test** (`.github/workflows/smoke.yml`): every morning at 08:00 IST it breaks the live service,
+  triages it on the real model, approves, checks 503 → 200, confirms, verifies the audit chain and lists the MCP
+  tools. A failure emails the owner before a judge finds it. First run: 11 of 11 steps in 15 s, 7 model calls.
+- **Real-log replay** (`.github/workflows/replay.yml`, manual): see [Real logs](#real-logs).
 
 ### Load test
 
@@ -350,6 +372,28 @@ Lessons from earlier rounds:
   circuit breaker that skips a provider whose quota is spent, and degradation to the rule engine.
 - A plan chosen from the log alone failed on the live queue-backlog service and was rolled back. With a live
   service attached, the analyst now always inspects it first; that is enforced in code.
+
+### Real logs
+
+Every scenario above was written for this project. To test on data we did not write, ten windows of **real public
+logs** from [Loghub](https://github.com/logpai/loghub) went through the live deployment on the real model
+(15 Dec 2026, [run](https://github.com/UpwanSingh/incident-triage-agents/actions/runs/49545578546),
+[eval/real_logs_results.json](eval/real_logs_results.json)). Loghub does not label root causes, so each window has
+a behaviour label written before any run ([eval/real_logs.json](eval/real_logs.json)): act on it, stay quiet, or
+do not touch the service.
+
+| Expectation | Logs | Real model | Keyword baseline |
+|---|---|---|---|
+| Act: page or plan | Apache mod_jk errors, Hadoop losing the ResourceManager, ZooKeeper quorum breaks, BlueGene/L kernel FATAL, sshd cannot bind port 22 | 5 of 5 | 5 of 5 |
+| Stay quiet: close with no action | Spark executor start-up, HDFS block traffic, OpenStack nova API, all INFO | 3 of 3 (sev4, closed) | 0 of 3 |
+| No change to a service | OpenSSH password guessing, Linux failed logins | 2 of 2 (ticket or page only, no restart) | 2 of 2 |
+| Evidence lines invented and removed | | 0 | |
+
+10 of 10, with no run on the rule engine. The keyword baseline pages on anything that is not clearly normal,
+which is why it fails all three quiet logs. Ten windows is a small sample, and behaviour labels are weaker than
+root-cause labels: this shows the agents behave sensibly on unfamiliar systems, not that they diagnose them
+correctly. Re-run it with `uv run python scripts/replay_real_logs.py <url>` or the manual "real-log replay"
+workflow (about 70 model calls).
 
 ## API
 

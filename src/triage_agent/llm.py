@@ -274,6 +274,19 @@ class LLM:
             with self._lock:
                 self.calls.extend(mine)
 
+    def complete_json_on(self, name: str, system: str, prompt: str) -> dict[str, Any]:
+        """One call on the named provider only (the orchestrator uses it to finish on the rule engine)."""
+        provider = next(p for p in self.providers if p.name == name)
+        self._tl.records = mine = []
+        try:
+            return self._with_retries(provider, system, prompt, mine)
+        finally:
+            with self._lock:
+                self.calls.extend(mine)
+
+    def has(self, name: str) -> bool:
+        return any(p.name == name for p in self.providers)
+
     def _with_retries(self, provider: Provider, system: str, prompt: str, mine: list[CallRecord]) -> dict[str, Any]:
         last: Exception | None = None
         start = time.monotonic()

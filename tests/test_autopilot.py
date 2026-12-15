@@ -175,3 +175,28 @@ def test_autopilot_leaves_a_plan_it_may_not_run_waiting_and_says_why(lenient):
     assert declined and any("rotate_certificate" in r for r in declined[0]["payload"]["reasons"])
     # a person can still approve it the usual way
     assert c.post(f"/api/incidents/{iid}/decision", json={"approve": True}).json()["status"] == "approved"
+
+
+# ---------- degrade instead of dying when the model is slow ----------
+
+def test_a_slow_model_hands_the_rest_of_the_run_to_the_rule_engine_instead_of_failing():
+    import time as _t
+
+    class Slow(MockProvider):
+        def generate(self, system, prompt, timeout):
+            _t.sleep(0.12)
+            return super().generate(system, prompt, timeout)
+
+    llm = LLM([Slow(MOCK_HANDLERS, name="gemini"), MockProvider(MOCK_HANDLERS, name="rules")], sleep=lambda s: None)
+    orch = Orchestrator(llm, Store(), deadline_s=0.5)
+    iid, _ = orch.start("2026-12-09T14:02:11Z service=checkout-api level=error err=\"too many connections\"")
+    inc = orch.run(iid)
+    assert inc["status"] == "awaiting_approval", inc["state"].get("error")
+    ev = orch.store.events(iid)
+    assert any(e["kind"] == "guardrail" and e["payload"].get("rule") == "time_budget_degrade_to_rules" for e in ev)
+    assert inc["state"]["usage"]["degraded_to_rules"]
+
+
+def test_an_inconclusive_hypothesis_is_accepted():
+    from triage_agent.agents.log_analyst import Hypothesis
+    assert Hypothesis(cause="disk", verdict="inconclusive", reason="no disk metrics").verdict == "inconclusive"

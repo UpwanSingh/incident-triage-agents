@@ -21,18 +21,20 @@ draft the fix, code decides what is allowed, and a person approves.
 | Outputs: Slack card for the pending plan, Slack message for the decision and result, OpenTelemetry trace, postmortem draft | Built |
 | Storage: SQLite, or Postgres shared by every instance | Built, Postgres path tested in CI |
 | Who approved: approver tokens, two-person rule for irreversible plans, keyed tamper-evident audit log | Built |
-| Running the fix: live HTTP target, sandbox, kubectl runner (dry run by default) | Built. kubectl runner tested with a stand-in binary, not yet on a real cluster |
+| Running the fix: live HTTP target, sandbox, kubectl runner (dry run by default) | Built. kubectl runner tested on every push in a kind cluster with the least-privilege Role in [deploy/rbac.yaml](../deploy/rbac.yaml); not yet on a team's cluster |
+| Autonomy: opt-in autopilot for reversible, reviewed, high-confidence plans, rolled back if the fix does not hold | Built and tested (`tests/test_autopilot.py`, including a 3,000-plan property test) |
 | Supply chain: four runtime dependencies, lint, dependency audit, Dependabot, eval gate in CI | Built |
 
 ## Next 30 days: one design partner
 
 Goal: one team runs this beside their on-call for a month, on staging, and we learn whether the plans are right.
 
-1. Run the kubectl runner against a real staging cluster in dry-run mode with the Role in
-   [SECURITY.md](SECURITY.md). Exit test: twenty approved plans validated by the API server with no rejected
+1. Run the kubectl runner against the partner's staging cluster in dry-run mode with the Role in
+   [deploy/rbac.yaml](../deploy/rbac.yaml). Exit test: twenty approved plans validated by the API server with no rejected
    command.
 2. Replay the team's last 50 real incidents through the pipeline and score them the same way the eval does.
-   This replaces the synthetic scenarios, which are the weakest part of today's proof.
+   A first step is done: 10 windows of public Loghub logs passed 10 of 10 behaviour checks on the real model.
+   A partner's incidents with known root causes are still the stronger proof.
 3. Load the team's own runbooks (the retriever already searches and cites user runbooks).
 4. Measure two numbers and publish them whatever they are: how often the first plan matches what the engineer
    actually did, and minutes from alert to an approved plan.
@@ -70,7 +72,7 @@ above is how that gets tested.
 
 ## Risks we already know about
 
-- **Synthetic proof.** Every scenario and runbook here was written for this project. Real incident history is
+- **Synthetic proof.** Every scenario and runbook here was written for this project, apart from 10 windows of public Loghub logs. Real incident history is
   the first thing to get.
 - **A wrong but allowed action.** The catalog stops dangerous actions, not mistaken ones. The human gate, the
   per-step checks, the rollback and the watch window are the defence, and the two-person rule covers

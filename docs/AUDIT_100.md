@@ -72,7 +72,7 @@ the load test, and a read of the rubric, resources page and recent winning incid
 | 45 | Multi-service causal graph for cascades | M | L | Later |
 | 46 | Metrics and traces as inputs, not only logs | M | L | Later |
 | 47 | Let the verifier call tools | L | M | No: keeps the verifier cheap and its inputs fixed |
-| 48 | Auto-approve low-risk plans | M | S | No: the human gate is the point of the design |
+| 48 | Auto-approve low-risk plans | M | S | Shipped later (Dec 15) as opt-in autopilot. We first said no because the human gate is the point. The hackathon brief asks for autonomy, and industry practice is graded autonomy, so the gate became a published policy: reversible actions only, confidence at least 80%, never sev1, rollback if the fix does not hold, every decision in the audit chain |
 | 49 | Runbook suggestions when a fix differed from the runbook | L | M | Later |
 | 50 | Per-team action catalogs | L | M | Later |
 

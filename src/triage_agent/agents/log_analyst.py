@@ -13,7 +13,7 @@ MAX_PROBES = 3
 
 class Hypothesis(BaseModel):
     cause: str
-    verdict: Literal["supported", "ruled_out"]
+    verdict: Literal["supported", "ruled_out", "inconclusive"]
     reason: str = Field(description="the evidence for or against it")
 
 
@@ -59,7 +59,7 @@ def _prompt(state: dict[str, Any]) -> str:
         "precede it, and which service errors most. A noisy warning that repeats is not necessarily the cause.\n\n"
         + _tools(state) +
         "Work like an investigator: name 2 or 3 candidate causes, test each against the evidence, and mark each "
-        "supported or ruled_out with the reason. Exactly one should end up supported, and it is the probable_cause.\n\n"
+        "supported, ruled_out or inconclusive (the evidence does not decide it) with the reason. Exactly one should end up supported, and it is the probable_cause.\n\n"
         "Return JSON with keys service, error_type, severity (sev1 = outage, sev4 = minor), "
         "probable_cause, evidence (lines copied verbatim from the input or from the observations), first_seen "
         "(timestamp or null), hypotheses ([{cause, verdict, reason}]), confidence (0..1. Be calibrated: 0.9 or more only when a log line or "
