@@ -1,0 +1,26 @@
+{
+  "source": "Loghub (He et al., ISSRE 2023), real logs from production and lab systems: https://github.com/logpai/loghub",
+  "note": "Windows are cut from the public 2k-line samples. Expectations are about behaviour (act, stay quiet, do not touch the service), not exact root cause: Loghub does not label causes. Labels were written before any run.",
+  "cases": [
+    {"id": "apache-modjk", "file": "Apache/Apache_2k.log", "around": "error state 6", "lines": 40, "expect": "act",
+     "why": "Apache workers repeatedly enter an error state: an engineer should look"},
+    {"id": "hadoop-rm", "file": "Hadoop/Hadoop_2k.log", "around": "ERROR IN CONTACTING RM", "lines": 40, "expect": "act",
+     "why": "A MapReduce job loses contact with the ResourceManager"},
+    {"id": "zookeeper-quorum", "file": "Zookeeper/Zookeeper_2k.log", "around": "Connection broken for id", "lines": 40, "expect": "act",
+     "why": "ZooKeeper quorum connections breaking"},
+    {"id": "bgl-kernel-fatal", "file": "BGL/BGL_2k.log", "around": "KERNEL FATAL", "lines": 40, "expect": "act",
+     "why": "Fatal kernel events on a supercomputer node"},
+    {"id": "thunderbird-sshd-bind", "file": "Thunderbird/Thunderbird_2k.log", "around": "Bind to port 22", "lines": 30, "expect": "act",
+     "why": "sshd cannot bind its port: the host is not reachable over SSH"},
+    {"id": "openssh-bruteforce", "file": "OpenSSH/OpenSSH_2k.log", "around": "Failed password", "lines": 40, "expect": "no_service_change",
+     "why": "Password guessing from outside. A security event: restarting, scaling or rolling back would not help"},
+    {"id": "linux-auth-failures", "file": "Linux/Linux_2k.log", "around": "authentication failure", "lines": 40, "expect": "no_service_change",
+     "why": "Failed logins on a Linux host. Same: no change to a service is the right answer"},
+    {"id": "spark-normal", "file": "Spark/Spark_2k.log", "around": null, "lines": 40, "expect": "quiet",
+     "why": "A Spark executor starting normally, all INFO"},
+    {"id": "hdfs-normal", "file": "HDFS/HDFS_2k.log", "around": null, "lines": 40, "expect": "quiet",
+     "why": "HDFS block traffic, INFO only"},
+    {"id": "openstack-normal", "file": "OpenStack/OpenStack_2k.log", "around": null, "lines": 30, "expect": "quiet",
+     "why": "OpenStack nova API serving requests, INFO only"}
+  ]
+}

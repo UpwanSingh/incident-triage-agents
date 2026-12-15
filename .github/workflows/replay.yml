@@ -1,0 +1,27 @@
+name: real-log replay
+
+# Real public logs (Loghub) through the live deployment, scored against behaviour labels written before any run
+# (eval/real_logs.json). Manual only: one run costs about 70 model calls on the live key.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Deployment to replay against"
+        default: "https://incident-triage-agents.vercel.app"
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync
+      - run: uv run python scripts/replay_real_logs.py "${{ inputs.url }}" --out real_logs_results.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: real-log-replay
+          path: real_logs_results.json
