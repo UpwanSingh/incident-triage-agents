@@ -73,13 +73,17 @@ def image_of(name: str) -> str:
 
 
 def test_the_app_role_is_enough_for_its_actions_and_nothing_else(cluster):
-    apply(deployment("rbac-probe", GOOD))
+    apply(deployment("rbac-probe", "nginx:1.26-alpine"))
+    wait_ready("rbac-probe")
+    k("-n", NS, "set", "image", "deployment/rbac-probe", f"web={GOOD}")  # a second release, so there is one to undo
     wait_ready("rbac-probe")
     r = KubectlRunner(namespace=NS, apply=False, kubectl=cluster)
-    for action, params in [("scale_replicas", {"service": "rbac-probe", "replicas": 3}),
+    for action, params in [("rollback_deploy", {"service": "rbac-probe"}),
+                           ("scale_replicas", {"service": "rbac-probe", "replicas": 3}),
                            ("restart_service", {"service": "rbac-probe"}),
                            ("increase_memory_limit", {"service": "rbac-probe", "memory": "128Mi"})]:
         r.apply(action, params)  # server-side dry run: admitted by the API server, so RBAC allowed it
+    assert image_of("rbac-probe") == GOOD  # and nothing was stored
     as_app = [cluster, "-n", NS]
     for forbidden in (["delete", "deployment/rbac-probe"], ["get", "secrets"], ["create", "deployment", "x", "--image=nginx"],
                       ["-n", "kube-system", "scale", "deployment/coredns", "--replicas=0"]):

@@ -15,9 +15,11 @@ Safety choices:
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import time
 from typing import Any
 
 NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
@@ -73,7 +75,11 @@ class KubectlRunner:
         if action == "rollback_deploy":
             return self._run("rollout", "undo", dep, mutate=True)
         if action == "restart_service":
-            return self._run("rollout", "restart", dep, mutate=True)
+            # What `kubectl rollout restart` does, written as a patch: rollout restart has no --dry-run flag, so
+            # in dry-run mode it could not be validated by the API server (found by the kind end-to-end job).
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            return self._run("patch", dep, "--type=merge", "-p", json.dumps(
+                {"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": stamp}}}}}), mutate=True)
         if action == "scale_replicas":
             n = int(params["replicas"])
             self._before[(action, dep)] = self._run("get", dep, "-o", "jsonpath={.spec.replicas}")

@@ -47,10 +47,12 @@ silently block incident response, and cannot wave one through either: policy sti
 
 `RUNNER=kubectl` sends approved steps to kubectl. Give the app the service account in
 [deploy/rbac.yaml](../deploy/rbac.yaml) and nothing else: one namespace, deployments only, no create, no delete,
-no secrets. The first version of this Role (get and patch on deployments) was too small: `rollout undo` and
-`rollout status` also read replica sets. The Kubernetes end-to-end job found that on a real API server, and it
-now checks on every push that the Role allows each catalog action and refuses deletes, secrets, creates and
-other namespaces (`tests/test_kind.py`, run in a kind cluster by `.github/workflows/kind.yml`).
+no secrets. `rollout undo` and `rollout status` read replica sets, so the Role may read those too. The
+Kubernetes end-to-end job checks on every push, on a real API server, that this Role allows each catalog action
+and refuses deletes, secrets, creates and other namespaces. It also found a real bug: `kubectl rollout restart`
+has no `--dry-run` flag, so a restart could not be validated in dry-run mode. The runner now sends the same
+change as a patch, which the API server can dry-run. Tests: `tests/test_kind.py`, run in a kind cluster by
+`.github/workflows/kind.yml`.
 
 Changes are sent with `--dry-run=server` until `KUBECTL_APPLY=1` is set.
 
