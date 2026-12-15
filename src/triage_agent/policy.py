@@ -143,8 +143,8 @@ def autopilot_blockers(state: dict[str, Any]) -> list[str]:
     actions = proposal.get("actions") or []
     if not actions:
         out.append("there is no plan")
-    if analysis.get("severity") == "sev1":
-        out.append("sev1 incidents always go to a human")
+    if analysis.get("severity") in ("sev1", "sev2") and not any(a.get("action") == "page_oncall" for a in actions):
+        out.append(f"{analysis.get('severity')} needs a page to on-call in the same plan, so a person knows at once")
     conf = min(float(analysis.get("confidence", 0) or 0), float(proposal.get("confidence", 1) or 0))
     if conf < AUTOPILOT_MIN_CONFIDENCE:
         out.append(f"confidence {conf:.2f} is below {AUTOPILOT_MIN_CONFIDENCE}")
@@ -169,5 +169,5 @@ def autopilot_blockers(state: dict[str, Any]) -> list[str]:
 def autopilot_conditions() -> dict[str, Any]:
     """The rules autopilot ran under, recorded with each decision it makes so the audit log shows them."""
     return {"actions": sorted(AUTOPILOT_ACTIONS), "min_confidence": AUTOPILOT_MIN_CONFIDENCE,
-            "max_changing_steps": AUTOPILOT_MAX_CHANGES, "never": ["sev1", "a contested or rejected review",
+            "max_changing_steps": AUTOPILOT_MAX_CHANGES, "sev1_sev2": "only with a page to on-call in the same plan", "never": ["a contested or rejected review",
                                                                    "a policy violation", "text addressed to the agents"]}

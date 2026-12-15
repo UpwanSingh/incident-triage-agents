@@ -167,7 +167,7 @@
         <div id="breaklist"></div>
       </div>
       <label class="chaos"><input type="checkbox" id="chaos"> <span><b>Chaos mode</b> <span class="muted">inject a provider outage, a timeout, broken JSON and a hallucinated log line into this run</span></span></label>
-      <label class="chaos auto"><input type="checkbox" id="autopilot"> <span><b>Autopilot for safe fixes</b> <span class="muted">a reversible, reviewed plan with confidence of 80% or more runs without waiting for you; a fix that does not hold is rolled back and handed to on-call. Sev1, deletes, certificates and contested plans still wait for a human</span></span></label>
+      <label class="chaos auto"><input type="checkbox" id="autopilot"> <span><b>Autopilot for safe fixes</b> <span class="muted">a reversible, reviewed plan with confidence of 80% or more runs without waiting for you; a fix that does not hold is rolled back and handed to on-call. sev1 and sev2 plans must also page on-call. Deletes, certificates and contested plans still wait for a human</span></span></label>
       <div class="row"><button id="run">Triage incident</button><span id="runmsg" class="small muted" role="status"></span></div>
     </section>
     <section class="panel">
@@ -439,7 +439,7 @@ function renderDetail(inc) {
       ${apDeclined.payload.reasons.map(r => `<div class="viol nb">! ${esc(r)}</div>`).join('')}</div>`;
   if (byAutopilot) { const c = ev.find(e => e.kind === 'decision' && e.payload.approver === 'autopilot')?.payload.conditions || {};
     P += `<div class="card" style="border-color:var(--good)"><h3>Approved by autopilot <span class="muted small">policy, not the model, cleared this plan to run without a human</span></h3>
-      <div class="small">✓ reviewing agent approved · ✓ no policy violation · ✓ confidence at least ${pct(c.min_confidence)}% · ✓ not sev1 · ✓ at most ${c.max_changing_steps} changing steps · ✓ every action reversible (${(c.actions||[]).map(esc).join(', ')})</div>
+      <div class="small">✓ reviewing agent approved · ✓ no policy violation · ✓ confidence at least ${pct(c.min_confidence)}% · ✓ sev1 and sev2 page on-call in the same plan · ✓ at most ${c.max_changing_steps} changing steps · ✓ every action reversible (${(c.actions||[]).map(esc).join(', ')})</div>
       <div class="small muted" style="margin-top:4px">The decision is in the audit log under the name "autopilot". If the fix had not held through the watch window, every step would have been rolled back and the incident handed to on-call.</div></div>`; }
   if (inc.status === 'awaiting_approval')
     P += `<div class="card" style="border-color:var(--warn)"><h3>Your decision</h3>

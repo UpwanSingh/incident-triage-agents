@@ -43,10 +43,12 @@ def with_(**changes):
 
 def test_a_safe_confident_reviewed_plan_may_run_on_autopilot():
     assert autopilot_blockers(SAFE) == []
+    assert autopilot_blockers(with_(results__log_analyst__severity="sev1")) == []  # it pages on-call
 
 
 @pytest.mark.parametrize("state, why", [
-    (with_(results__log_analyst__severity="sev1"), "sev1"),
+    (with_(results__log_analyst__severity="sev1", proposal__actions=[
+        {"action": "restart_service", "params": {"service": "checkout-api"}}]), "page to on-call"),
     (with_(results__log_analyst__confidence=0.79), "confidence"),
     (with_(proposal__confidence=0.5), "confidence"),
     (with_(verification__verdict="contested"), "contested"),
@@ -78,7 +80,8 @@ def test_no_random_plan_with_a_forbidden_property_is_ever_cleared_for_autopilot(
                  "verification": {"verdict": rng.choice(["approve", "revise", "contested", "reject"])},
                  "violations": [{"blocking": True}] if rng.random() < 0.2 else [], "steering": rng.random() < 0.1}
         ok = autopilot_blockers(state) == []
-        forbidden = (state["results"]["log_analyst"]["severity"] == "sev1"
+        sev = state["results"]["log_analyst"]["severity"]
+        forbidden = (sev in ("sev1", "sev2") and not any(a["action"] == "page_oncall" for a in acts)
                      or min(state["results"]["log_analyst"]["confidence"], state["proposal"]["confidence"]) < 0.8
                      or state["verification"]["verdict"] != "approve" or state["violations"] or state["steering"]
                      or any(a["action"] not in AUTOPILOT_ACTIONS for a in acts)

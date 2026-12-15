@@ -52,7 +52,7 @@ Built for the Zyrelyx Global AI Hackathon, December 2026.
   policy blocks any plan that does not page a human.
 - **Autopilot for safe fixes (optional).** Tick it and a plan runs without waiting for a person, but only if
   code finds every condition true: the reviewing agent approved, no policy rule is broken, confidence scored by
-  code is at least 80%, it is not sev1, every action is reversible and on the autopilot list (no deletes, no
+  code is at least 80%, a sev1 or sev2 plan also pages on-call, every action is reversible and on the autopilot list (no deletes, no
   certificates, no volume changes), at most three changing steps, and no text in the input addressed to the
   agents. After the last step the watch window decides: if the service does not stay healthy, every step is
   rolled back and the incident goes to on-call. Each autopilot decision is in the audit chain under the name
