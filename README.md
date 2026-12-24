@@ -16,7 +16,7 @@ If a step had failed, the earlier ones would have been rolled back.
 |---|---|---|
 | Does the fix work? | The model says so | The plan runs against a real broken service; its health check goes from **503 to 200**, or it does not |
 | A step fails halfway | Left half-applied | Executor stops and **rolls back** earlier steps in reverse order |
-| Who can run things | The agent, on its own | Nobody without a **human approval**; over **MCP** other agents get no approve tool |
+| Who can run things | The agent, on its own | Nobody without a **human approval**, unless a human opts in to autopilot for safe fixes; over **MCP** other agents get no approve tool |
 | Evidence | Model's summary | Verbatim log lines, checked by code; invented lines are removed |
 | Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained, then **22 of 22** injection runs after the fixes; **18 of 18** broken services recovered; 115 tests, 4 of them on a real Kubernetes cluster; a daily smoke test of the live site; chaos mode you can trigger live |
 
