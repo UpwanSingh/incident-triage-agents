@@ -27,7 +27,7 @@ and hand the on-call engineer a reviewed, policy-checked plan with rollback step
 | | |
 |---|---|
 | **Live demo** | https://incident-triage-agents.vercel.app (click **Break the live service**, then **Break it**; or press **▶ Run a sample incident**) |
-| **Demo video** | https://youtu.be/fWfttpn0hJ8 |
+| **Demo video** | https://youtu.be/nWnjocfNP1U |
 | **Judging in 3 minutes** | [docs/JUDGING.md](docs/JUDGING.md): three one-minute things to try, mapped to the rubric |
 | **Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Security** | [docs/SECURITY.md](docs/SECURITY.md): the OWASP Top 10 for Agentic Applications, mapped to controls, tests and open gaps |

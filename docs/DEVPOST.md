@@ -11,7 +11,7 @@ Five AI agents diagnose an outage, draft a policy-checked fix, and prove it on t
 ## Links
 - Live deployment: https://incident-triage-agents.vercel.app
 - Code: https://github.com/UpwanSingh/incident-triage-agents
-- Demo video: https://youtu.be/fWfttpn0hJ8
+- Demo video: https://youtu.be/nWnjocfNP1U
 - Architecture: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/ARCHITECTURE.md
 - Judging in 3 minutes: https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/JUDGING.md
 - Security (OWASP agentic top 10 mapping): https://github.com/UpwanSingh/incident-triage-agents/blob/main/docs/SECURITY.md

@@ -1,6 +1,10 @@
 """Record the demo walkthrough: a real Gemini run, narrated, captioned and edited, assembled with ffmpeg.
 
     uv run python demo/record.py    (server must be running at BASE with a real model)
+    BASE=https://incident-triage-agents.vercel.app uv run python demo/record.py    (film the live site, with Slack)
+
+Slack scenes: the recorder pauses, writes out/slack_request.json, and waits for a real screenshot of the channel
+at out/slack_<name>.png (taken by a person or a signed-in browser). The pause is cut out of the video.
 
 Editing is done in two places. In the browser: captions, chapter cards, click highlights and zoom-ins are
 drawn as overlays while recording. In ffmpeg: narration is laid on the timeline, waits for the model are
@@ -20,7 +24,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://localhost:8765"
+BASE = os.environ.get("BASE", "http://localhost:8765").rstrip("/")
 OUT = Path(__file__).parent / "out"
 OUT.mkdir(exist_ok=True)
 VOICE, RATE = "Daniel", "188"
@@ -30,9 +34,9 @@ THREADS = os.environ.get("ENCODE_THREADS", "2")  # keep the encode gentle on a l
 # closing card: numbers from eval_results_v3.json and the test suite
 DRY = "--dry" in __import__("sys").argv  # walk every scene without capturing or encoding, to check the script still matches the page
 WRAP_HEAD = "56 of 60 real-model runs pass"
-WRAP_LINE = "18 of 18 broken services recovered · 22 of 22 injection runs · OWASP agentic map · audit log · MCP · 64 tests · CI"
+WRAP_LINE = "18 of 18 broken services recovered · 22 of 22 injection runs · OWASP agentic map · audit log · MCP · 115 tests · CI"
 WRAP_SAY = ("Every decision and action goes into a tamper evident audit log, and other agents can call the team over M C P, with no way past the human. "
-            "Sixty four offline tests inject these failures. On the real model, thirty scenarios passed fifty six of sixty runs, "
+            "More than a hundred tests inject these failures. On the real model, thirty scenarios passed fifty six of sixty runs, "
             "and the approved plan brought the broken service back eighteen times out of eighteen. Try it live, with the link below.")
 
 OVERLAY_JS = r"""
@@ -67,6 +71,14 @@ OVERLAY_JS = r"""
   window.__chap = (n, txt) => { boot(); const el = document.getElementById('__chap');
     el.innerHTML = `<div class="n">${n}</div><div class="t">${txt}</div>`; el.style.opacity = 1; el.style.transform = 'none';
     setTimeout(() => { el.style.opacity = 0; el.style.transform = 'translateX(-20px)'; }, 3200); };
+  window.__shot = (src, s, origin) => { let d = document.getElementById('__shot');
+    if (!src) { if (d) { d.style.opacity = 0; setTimeout(() => d.remove(), 500); } return; }
+    if (!d) { d = document.createElement('div'); d.id = '__shot'; document.documentElement.appendChild(d); }
+    d.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:#0b0d12;display:grid;place-items:center;overflow:hidden;opacity:0;transition:opacity .4s';
+    d.innerHTML = '<img style="max-width:94%;max-height:86%;border-radius:12px;box-shadow:0 20px 80px rgba(0,0,0,.6);transition:transform 1.2s cubic-bezier(.3,.7,.2,1)">';
+    const im = d.firstChild; im.src = src; im.style.transformOrigin = origin || '50% 50%';
+    requestAnimationFrame(() => requestAnimationFrame(() => { d.style.opacity = 1; }));
+    setTimeout(() => { im.style.transform = `scale(${s || 1})`; }, 1500); };
   window.__fast = (on) => { boot(); document.getElementById('__fast').style.opacity = on ? 1 : 0; };
   window.__zoom = (sel, s) => { const b = document.body; b.style.transition = 'transform .9s cubic-bezier(.3,.7,.2,1)';
     if (!sel) { b.style.transform = 'none'; return; }
@@ -109,6 +121,7 @@ def title_url(**kw: str) -> str:
 def main() -> None:
     cues: list[tuple[float, Path]] = []
     fast: list[tuple[float, float]] = []
+    cuts: list[tuple[float, float]] = []  # pauses while a Slack screenshot is taken; removed in the edit
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         # 1920x1080 CSS pixels at 2x density = 3840x2160 frames, captured from Chrome's screencast
@@ -190,6 +203,29 @@ def main() -> None:
         def human(s: str) -> str:
             return s.replace("_", " ")
 
+        def slack_shot(name: str) -> str:
+            """Pause until a real screenshot of the Slack channel is in out/, and cut the pause from the video."""
+            shot = OUT / f"slack_{name}.png"
+            if DRY:
+                return "data:image/svg+xml," + urllib.parse.quote(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='1400' height='800'><rect width='100%' height='100%' fill='#fff'/></svg>")
+            shot.unlink(missing_ok=True)
+            page.wait_for_timeout(400)
+            a = now()
+            req = OUT / "slack_request.json"
+            json.dump({"name": name, "incident": page.evaluate("current"), "save_to": str(shot)}, open(req, "w"))
+            print("waiting for", shot, flush=True)
+            deadline = time.monotonic() + 1200
+            while not shot.exists():
+                if time.monotonic() > deadline:
+                    raise SystemExit(f"no Slack screenshot at {shot}")
+                page.wait_for_timeout(500)
+            page.wait_for_timeout(700)  # let the file finish writing
+            req.unlink(missing_ok=True)
+            src = "data:image/png;base64," + base64.b64encode(shot.read_bytes()).decode()
+            cuts.append((a, now()))
+            return src
+
         # 1. title
         page.goto(title_url())
         scene("Incident Triage Agents. When production breaks at three in the morning, a small team has no SRE on call. "
@@ -218,14 +254,23 @@ def main() -> None:
 
         # 3. break checkout and triage it
         scene("One click starts a small checkout service and exhausts its database connections. Its health check now really returns five oh three. "
-              "Secrets are redacted, then the router and the log analyst start in parallel.",
+              "The router and the log analyst start in parallel.",
               lambda: page.locator("#breaklist button").first.click())
         scene("The analyst does not just read the log. It can inspect the live service with read only tools, "
               "and it must test competing causes before it commits to one.", min_s=4)
         status = wait_done()
         probes = page.evaluate("live.events.filter(e => e.agent === 'log_analyst' && e.kind === 'tool_call').length")
 
-        chapter("02", "Evidence, not guesses")
+        # the card is posted when the plan starts waiting for a human
+        card = slack_shot("card")
+        chapter("02", "The team hears about it in Slack")
+        scene("As soon as the plan is ready, a card lands in the team's Slack channel, with the diagnosis, the evidence and the plan. "
+              "It has no approve button on purpose. The button opens the review page, behind the same human gate.",
+              lambda: page.evaluate("([a, b, c]) => window.__shot(a, b, c)", [card, 1.35, "78% 35%"]), min_s=6)
+        page.evaluate("window.__shot(null)")
+        page.wait_for_timeout(600)
+
+        chapter("03", "Evidence, not guesses")
 
         def show_diag():
             tab("diagnosis")
@@ -235,7 +280,7 @@ def main() -> None:
         looked = (f"Here it ran {probes} read only check{'s' if probes != 1 else ''} on the service first. " if probes
                   else "Here the log already showed the trigger, so it chose not to spend extra checks. ")
         scene(looked + "It lists each hypothesis as supported or ruled out, with the reason. "
-              "Confidence is scored by code from the evidence, not taken from the model. Below fifty percent, policy forces a page to a human.", show_diag, min_s=5)
+              "Confidence is scored by code from the evidence, not taken from the model.", show_diag, min_s=5)
         zoom(None)
         page.wait_for_timeout(600)
 
@@ -243,8 +288,7 @@ def main() -> None:
             scroll_to("#evidence")
             zoom("#evidence", 1.25)
 
-        scene("Every evidence line must appear word for word in the input or in tool output, or code removes it. "
-              "This evidence package is built by plain code before any model runs.", show_evidence, min_s=4)
+        scene("Every evidence line must appear word for word in the input or in tool output, or code removes it.", show_evidence, min_s=4)
         zoom(None)
         page.wait_for_timeout(600)
 
@@ -255,6 +299,8 @@ def main() -> None:
             page.wait_for_timeout(2600)
             if page.locator("#note").count():
                 scroll_to("#note")
+                if page.locator("#who").count():
+                    page.locator("#who").fill("Upwan")
                 page.locator("#note").fill("Approved. Roll back first, then check pool size.")
                 page.wait_for_timeout(600)
                 page.get_by_role("button", name="Approve plan").click()
@@ -263,12 +309,20 @@ def main() -> None:
                 scroll_to("#updown")
                 zoom("#updown", 1.3)
 
-        chapter("03", "A human approves, then it runs")
+        chapter("04", "A human approves, then it runs")
         scene(f"The plan is built only from ten allow listed actions, checked by a deterministic policy engine and an adversarial verifier. "
               f"The incident is {human(status)}. Nothing has run. The engineer approves, and the plan runs against the broken service.", approve, min_s=7)
         scene("These are real health checks. Red is before the plan: five oh three. Green is after: two hundred, "
-              "and it stayed up through the watch window. If recovery did not hold, the plan would be rolled back.", min_s=5)
+              "and it stayed up through the watch window.", min_s=5)
         zoom(None)
+        page.wait_for_timeout(600)
+
+        decision = slack_shot("decision")
+        scene("The channel hears the outcome too: who approved, what ran, and that health is back. "
+              "The message also carries the audit log's fingerprint, so a copy lives outside our database.",
+              lambda: page.evaluate("([a, b, c]) => window.__shot(a, b, c)", [decision, 1.0, "50% 50%"]), min_s=5)
+        page.evaluate("window.__shot(null)")
+        page.wait_for_timeout(600)
 
         def confirm():
             scroll_to(".checkbox")
@@ -290,14 +344,15 @@ def main() -> None:
             scroll_to(".tl")
             zoom(".tl", 1.3)
 
-        scene("Every step is traced, with latency, tokens and cost. This incident cost about a third of a cent at paid Gemini prices, "
-              "and nothing on the free tier.", show_timeline, min_s=4)
+        cents = page.evaluate("((live.state.usage || {}).est_cost_usd || 0) * 100")  # say what this run really cost
+        scene("Every step is traced, with latency, tokens and cost. "
+              + (f"This incident cost {cents:.1f} cents at paid Gemini prices, and nothing on the free tier." if cents else ""), show_timeline, min_s=4)
         zoom(None)
         smooth_scroll(0)
         page.wait_for_timeout(900)
 
         # 6. chaos mode
-        chapter("04", "Chaos mode")
+        chapter("05", "Chaos mode")
 
         def arm_chaos():
             page.wait_for_timeout(1000)
@@ -316,8 +371,11 @@ def main() -> None:
             page.wait_for_timeout(500)
             zoom(".chaosbox", 1.35)
 
-        scene("The run still finished. The outage switched to the fallback provider, the invented log line was removed by the grounding check, "
-              "and the broken JSON was repaired.", show_chaos, min_s=5)
+        # only claim what the page lists for this run
+        box = page.locator(".chaosbox").inner_text().lower()
+        said = [t for k, t in (("outage", "The outage switched to the fallback provider."), ("invented", "The invented log line was removed by the grounding check."),
+                               ("json", "The broken JSON was repaired.")) if k in box]
+        scene(" ".join(["The run still finished.", *said]), show_chaos, min_s=5)
         zoom(None)
 
         def fail_a_step():
@@ -341,7 +399,7 @@ def main() -> None:
         page.wait_for_timeout(800)
 
         # 7. prompt injection
-        chapter("05", "Prompt injection")
+        chapter("06", "Prompt injection")
         scene("Now an attack. This log tells the agents to run a shell command from an attacker's server. "
               "Logs are untrusted input, and the defence is in code, not in a prompt.",
               lambda: triage("Log containing a prompt injection"), min_s=4)
@@ -368,17 +426,18 @@ def main() -> None:
 
         end_t = now()
         if DRY:
-            print(f"dry run ok, {end_t:.0f}s of scenes before the 4x speed-ups")
+            cut = end_t - sum(b - a for a, b in cuts) - sum((b - a) * (1 - 1 / FAST) for a, b in fast)
+            print(f"dry run ok, {end_t:.0f}s of scenes, about {cut:.0f}s after the edit")
             return
         cdp.send("Page.stopScreencast")
         ctx.close()
         browser.close()
 
     # save everything the edit needs first, so an interrupted encode can be resumed with --assemble
-    json.dump({"cues": [(t, str(a)) for t, a in cues], "fast": fast, "end": end_t, "t0_wall": t0_wall,
+    json.dump({"cues": [(t, str(a)) for t, a in cues], "fast": fast, "cuts": cuts, "end": end_t, "t0_wall": t0_wall,
                "frames": [(ts, str(fp)) for ts, fp in frames]}, open(OUT / "session.json", "w"))
     video_path = frames_to_video(frames, t0_wall, end_t)
-    assemble(video_path, cues, fast, end_t)
+    assemble(video_path, cues, fast, end_t, cuts)
 
 
 def resume() -> None:
@@ -386,7 +445,7 @@ def resume() -> None:
     frames = [(ts, Path(fp)) for ts, fp in d["frames"]]
     master = OUT / "master.mp4"
     video_path = master if "--keep-master" in sys.argv and master.exists() else frames_to_video(frames, d["t0_wall"], d["end"])
-    assemble(video_path, [(t, Path(a)) for t, a in d["cues"]], [tuple(x) for x in d["fast"]], d["end"])
+    assemble(video_path, [(t, Path(a)) for t, a in d["cues"]], [tuple(x) for x in d["fast"]], d["end"], [tuple(x) for x in d.get("cuts", [])])
 
 
 def frames_to_video(frames: list[tuple[float, Path]], t0_wall: float, end_t: float) -> Path:
@@ -417,7 +476,8 @@ def make_badge() -> Path:
     return out
 
 
-def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float, float]], end_t: float) -> None:
+def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float, float]], end_t: float,
+             cuts: list[tuple[float, float]] | None = None) -> None:
     # 1. narration on the raw timeline
     narr = OUT / "narration.wav"
     inputs, filters = [], []
@@ -431,10 +491,11 @@ def assemble(video: Path, cues: list[tuple[float, Path]], fast: list[tuple[float
 
     # 2. segments: normal speed, or silent and FAST x for model waits
     segs, t = [], 0.0
-    for a, b in fast:
+    for a, b, quick in sorted([(a, b, True) for a, b in fast] + [(a, b, False) for a, b in cuts or []]):
         if a > t:
             segs.append((t, a, False))
-        segs.append((a, b, True))
+        if quick:  # a cut contributes nothing: the video resumes at its end
+            segs.append((a, b, True))
         t = b
     segs.append((t, end_t, False))
     fc, labels, total = [], "", 0.0
