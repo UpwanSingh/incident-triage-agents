@@ -26,7 +26,7 @@ Five AI agents diagnose an outage, draft a policy-checked fix, and prove it on t
 |---|---|---|
 | Does the fix work? | The model says so | The plan runs against a real broken service; its health check goes from **503 to 200**, or it does not |
 | A step fails halfway | Left half-applied | Executor stops and **rolls back** earlier steps in reverse order |
-| Who can run things | The agent, on its own | Nobody without a **human approval**; over **MCP** other agents get no approve tool |
+| Who can run things | The agent, on its own | Nobody without a **human approval**, unless a human opts in to autopilot for safe fixes; over **MCP** other agents get no approve tool |
 | Evidence | Model's summary | Verbatim log lines, checked by code; invented lines are removed |
 | Proof | A demo that worked once | **56 of 60** real-model runs over 30 scenarios with 10 injection variants, every failure explained, then **22 of 22** injection runs after the fixes; **18 of 18** broken services recovered; 115 tests, 4 of them on a real Kubernetes cluster; a daily smoke test of the live site; chaos mode you can trigger live |
 
@@ -56,7 +56,7 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 **Chaos mode.** Tick one box and a real run gets a provider outage, a timeout, an invented log line and broken JSON injected into the primary model. The page then lists each fault and how the system recovered: it switched to the fallback provider, retried, removed the invented line with the grounding check, and re-asked for valid JSON.
 
 ## How we built it
-- Python 3.13, FastAPI, Pydantic, SQLite, a vanilla-JS single page. Deployed on Vercel as a serverless function: each incident streams its trace events over one NDJSON response, and the final state is HMAC-signed so an approval can land on any instance. A Dockerfile runs the same app as a container.
+- Python 3.13, FastAPI, Pydantic, Postgres on the live site (SQLite locally), a vanilla-JS single page. Deployed on Vercel as a serverless function: each incident streams its trace events over one NDJSON response, and the final state is HMAC-signed so an approval can land on any instance. A Dockerfile runs the same app as a container.
 - A hand-written orchestrator (one file) rather than a framework, so every control decision is inspectable.
 - One model adapter for all calls: retries with exponential backoff, honours `Retry-After` and Gemini's `retryDelay`, paces quota-limited tiers, extracts and repairs JSON, and falls back through an ordered provider chain (Gemini, Anthropic, any OpenAI-compatible endpoint, offline mock).
 - Google Gemini (`gemini-3.5-flash-lite`) as the primary model.
@@ -64,7 +64,7 @@ Every step is written to a trace store. The UI shows the pipeline live, with an 
 - Runs export as OpenTelemetry spans (GenAI semantic conventions), and Prometheus Alertmanager webhooks are accepted as input. GitHub Actions runs the suite on every push.
 - Before the final push we reviewed 2026 research on AI SRE agents (Incident-Arena, OpenRCA, Free to Look, ITBench) and changed the design to match: an evidence package, verified fixes and repeat-run evals. The write-up is `docs/IMPROVEMENT_PLAN.md`.
 - A load test pushes 48 incidents through the full pipeline at 1, 4 and 12 at a time: throughput scales linearly to 198 incidents a minute with flat p95 latency and no failures, so the model's rate limit, not the orchestrator, is the bottleneck.
-- The executor talks to a three-method `Runner` interface. Two runners ship: a live target (a real service that is broken and repaired over HTTP) for the sample incidents, and a deterministic in-memory sandbox for everything else, so execution, checks and rollback are reproducible and tested; a Kubernetes or PagerDuty runner would implement the same interface.
+- The executor talks to a three-method `Runner` interface. Three runners ship: a live target (a real service that is broken and repaired over HTTP) for the sample incidents, a deterministic in-memory sandbox for everything else, so execution, checks and rollback are reproducible and tested, and a kubectl runner for Kubernetes (dry run by default). A PagerDuty runner would implement the same interface.
 - We mapped the design to the OWASP Top 10 for Agentic Applications (2026): each of the ten risks has a control, a file, a test and an honest note on what is still open (`docs/SECURITY.md`).
 - A security review pass added a content security policy and other headers, an MCP origin check that resists DNS rebinding, and an optional webhook token.
 - We audited the entry against the rubric and wrote down 100 improvement areas with what shipped and what we chose not to do (`docs/AUDIT_100.md`).
@@ -103,7 +103,7 @@ Next, in order (full plan in `docs/ROADMAP.md`):
 - Per-team runbooks and approval rights, and a vector database once a team has thousands of runbooks.
 
 ## Built with
-python, fastapi, pydantic, sqlite, gemini, gemini-embeddings, vercel, docker, javascript, bm25, mcp, opentelemetry, slack
+python, fastapi, pydantic, postgresql, sqlite, gemini, gemini-embeddings, vercel, docker, javascript, bm25, mcp, opentelemetry, slack
 
 ## Third-party code and data
 Libraries: FastAPI, Uvicorn, Pydantic, httpx. Models: Google Gemini API; fallback via the Pollinations text API. Runbooks and scenarios are synthetic examples written for this project. No other code was copied.
