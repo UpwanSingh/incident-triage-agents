@@ -547,7 +547,7 @@ function renderHome() {
         <div><b>503 → 200</b>the fix runs on a real broken service, then is watched</div>
         <div><b>56 / 60</b>real-model runs passed, across 30 scenarios with 10 injection attacks</div>
         <div><b>~20 s</b>to a checked plan, usually for under a cent</div>
-        <div><b>0</b>actions without human approval</div>
+        <div><b>0</b>actions without human approval, unless you turn on autopilot</div>
       </div></div>
     <h2>For judges: four things to try, about a minute each</h2>
     <div class="tour">${TOUR.map(([t, d, b], i) => `<div class="step ${done.includes(i+1) ? 'done' : ''}"><div class="n">${done.includes(i+1) ? '✓' : i+1}</div><div><h4>${t}</h4><p>${d}</p><button class="ghost sm" data-tour="${i}">${b}</button></div></div>`).join('')}</div>
