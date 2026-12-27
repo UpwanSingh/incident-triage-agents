@@ -18,7 +18,7 @@ triage-agent = "triage_agent.main:run"
 
 [project.optional-dependencies]
 postgres = [
-    "psycopg[binary]>=3.3.10",
+    "psycopg[binary]>=3.3.11",
 ]
 
 [build-system]
